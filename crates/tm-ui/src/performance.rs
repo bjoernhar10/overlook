@@ -155,7 +155,7 @@ impl PerformanceView {
         body.set_vexpand(true);
         let graphs = gtk::Box::new(gtk::Orientation::Vertical, 20);
         graphs.set_hexpand(true);
-        let main_graph = GraphView::new(260);
+        let main_graph = GraphView::new(230);
         main_graph.area.set_vexpand(true);
         graphs.append(&main_graph.root);
 
@@ -413,7 +413,7 @@ impl PerformanceView {
                 label.add_css_class("core-label");
                 let spec: SharedSpec = Rc::new(RefCell::new(GraphSpec::default()));
                 let area = gtk::DrawingArea::new();
-                area.set_content_height(56);
+                area.set_content_height(44);
                 area.set_hexpand(true);
                 let s2 = spec.clone();
                 area.set_draw_func(move |_, cr, w, h| {

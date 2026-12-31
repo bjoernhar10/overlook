@@ -261,7 +261,11 @@ impl SimpleComponent for App {
         {
             let tx = sender.input_sender().clone();
             std::thread::spawn(move || {
-                let rx = Sampler::spawn(Duration::from_secs(1));
+                let rx = if actions::use_mock_sampler() {
+                    Sampler::spawn_mock(Duration::from_secs(1))
+                } else {
+                    Sampler::spawn(Duration::from_secs(1))
+                };
                 while let Ok(snapshot) = rx.recv() {
                     if tx.send(Msg::Snapshot(Box::new(snapshot))).is_err() {
                         break;
@@ -293,7 +297,7 @@ impl SimpleComponent for App {
             window: window.clone(),
             shot_started: Cell::new(false),
         };
-        app.services.reload();
+        
         app.place_search();
 
         ComponentParts {
@@ -308,11 +312,7 @@ impl SimpleComponent for App {
                 devices::record(&mut self.history, &snapshot);
                 self.perf.update(&snapshot, &self.history);
                 self.apps.update(&snapshot.processes);
-                let t = self.ticks.get() + 1;
-                self.ticks.set(t);
-                if t % 5 == 0 && self.tab == Tab::Services {
-                    self.services.reload();
-                }
+                self.ticks.set(self.ticks.get() + 1);
             }
             Msg::Tab(tab) => {
                 self.tab = tab;

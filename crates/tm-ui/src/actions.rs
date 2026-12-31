@@ -5,24 +5,12 @@
 
 use gtk::gio;
 use tm_core::{procs, services, ActionError, ServiceScope};
-
-/// Signal für privilegierte Prozessaktionen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KillSignal {
-    Term,
-    Kill,
-}
+pub use tm_core::KillSignal;
 
 /// Einzige Stelle, die privilegierte Prozessaktionen aufruft.
-///
-/// Das Backend auf main bietet derzeit nur kill_privileged(pid) (SIGKILL).
-/// Sobald procs::terminate_privileged(pid) (SIGTERM) bzw.
-/// procs::signal_privileged(pid, KillSignal) auf main sind, wird hier nach
-/// signal verzweigt: Term => terminate_privileged, Kill => kill_privileged.
+/// SIGTERM für "Beenden", SIGKILL für "Beenden erzwingen".
 pub fn privileged(pid: i32, signal: KillSignal) -> Result<(), ActionError> {
-    match signal {
-        KillSignal::Term | KillSignal::Kill => procs::kill_privileged(pid),
-    }
+    procs::signal_privileged(pid, signal)
 }
 
 async fn blocking<T: Send + 'static>(
@@ -50,6 +38,8 @@ pub enum ServiceAction {
     Start,
     Stop,
     Restart,
+    Enable,
+    Disable,
 }
 
 pub async fn service(
@@ -61,14 +51,81 @@ pub async fn service(
         ServiceAction::Start => services::start(scope, &name),
         ServiceAction::Stop => services::stop(scope, &name),
         ServiceAction::Restart => services::restart(scope, &name),
+        ServiceAction::Enable => services::enable(scope, &name),
+        ServiceAction::Disable => services::disable(scope, &name),
     })
     .await?
 }
 
-/// Anzeigename und Icon einer App. Bis `tm_core::apps::resolve` auf `main`
-/// verfügbar ist, wird der Prozessname verwendet.
+/// Anzeigename und Icon einer App aus der .desktop-Datei, sonst der Prozessname.
 pub fn app_display(app_id: &str, fallback: &str) -> (String, Option<String>) {
-    let _ = app_id;
-    // Später: tm_core::apps::resolve(app_id).map(|m| (m.name, m.icon))
-    (fallback.to_owned(), None)
+    match tm_core::apps::resolve(app_id) {
+        Some(meta) => (meta.name, meta.icon),
+        None => (fallback.to_owned(), None),
+    }
+}
+
+/// Ergebnis eines Dienstlisten-Abrufs.
+pub struct ServiceLists {
+    pub system: Result<Vec<tm_core::ServiceInfo>, ActionError>,
+    pub user: Result<Vec<tm_core::ServiceInfo>, ActionError>,
+    /// true, wenn Beispieldaten verwendet werden.
+    pub mock: bool,
+}
+
+fn mock_forced() -> bool {
+    std::env::var("TM_MOCK").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn dbus_missing(r: &Result<Vec<tm_core::ServiceInfo>, ActionError>) -> bool {
+    matches!(r, Err(ActionError::Other(s)) if s.contains("D-Bus nicht erreichbar"))
+}
+
+/// Lädt System- und Benutzerdienste im Hintergrund.
+/// Mit TM_MOCK=1 oder wenn D-Bus nicht erreichbar ist, kommen Beispieldaten.
+pub async fn service_lists() -> ServiceLists {
+    let loaded = blocking(|| {
+        let mock = mock_forced();
+        if mock {
+            ServiceLists {
+                system: services::list_mock(ServiceScope::System),
+                user: services::list_mock(ServiceScope::User),
+                mock: true,
+            }
+        } else {
+            ServiceLists {
+                system: services::list(ServiceScope::System),
+                user: services::list(ServiceScope::User),
+                mock: false,
+            }
+        }
+    })
+    .await;
+    let mut lists = match loaded {
+        Ok(l) => l,
+        Err(e) => {
+            return ServiceLists {
+                system: Err(e.clone()),
+                user: Err(e),
+                mock: false,
+            }
+        }
+    };
+    if !lists.mock && (dbus_missing(&lists.system) || dbus_missing(&lists.user)) {
+        if let Ok(fallback) = blocking(|| ServiceLists {
+            system: services::list_mock(ServiceScope::System),
+            user: services::list_mock(ServiceScope::User),
+            mock: true,
+        })
+        .await
+        {
+            lists = fallback;
+        }
+    }
+    lists
+}
+
+/// true, wenn Beispieldaten für die Leistungs- und Prozessansicht gewünscht sind.
+pub fn use_mock_sampler() -> bool {
+    mock_forced()
 }

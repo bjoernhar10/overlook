@@ -1,6 +1,7 @@
 //! Dienste: System- und Benutzerdienste mit Filtern, Suche und Aktionen.
 
 use std::cell::{Cell, RefCell};
+use std::time::Duration;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -9,7 +10,7 @@ use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use crate::actions;
-use tm_core::{services, ServiceFilter, ServiceInfo, ServiceScope};
+use tm_core::{ServiceFilter, ServiceInfo, ServiceScope};
 
 use crate::apps::describe;
 use crate::format;
@@ -27,6 +28,8 @@ enum Action {
     Start,
     Stop,
     Restart,
+    Enable,
+    Disable,
 }
 
 fn status_text(s: &ServiceInfo) -> (&'static str, &'static str) {
@@ -118,6 +121,9 @@ pub struct ServicesView {
     start_btn: gtk::Button,
     stop_btn: gtk::Button,
     restart_btn: gtk::Button,
+    enable_btn: gtk::Button,
+    refresh_btn: gtk::Button,
+    hint: gtk::Label,
     summary: gtk::Label,
     toast: Box<dyn Fn(String)>,
     expanded_once: Cell<bool>,
@@ -192,7 +198,7 @@ impl ServicesView {
                 label.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 if numeric {
                     label.set_xalign(1.0);
-                    label.set_margin_end(10);
+                    label.set_margin_end(6);
                     label.add_css_class("num");
                 } else {
                     label.set_xalign(0.0);
@@ -319,7 +325,11 @@ impl ServicesView {
         let start_btn = gtk::Button::with_label("Start");
         let stop_btn = gtk::Button::with_label("Stop");
         let restart_btn = gtk::Button::with_label("Neu starten");
-        for b in [&start_btn, &stop_btn, &restart_btn] {
+        let enable_btn = gtk::Button::with_label("Aktivieren");
+        let refresh_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
+        refresh_btn.set_tooltip_text(Some("Dienste neu laden"));
+        refresh_btn.add_css_class("action");
+        for b in [&start_btn, &stop_btn, &restart_btn, &enable_btn] {
             b.add_css_class("action");
             b.set_sensitive(false);
         }
@@ -331,11 +341,17 @@ impl ServicesView {
 
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         bar.add_css_class("action-bar");
+        let hint = gtk::Label::new(Some("Beispieldaten"));
+        hint.add_css_class("hint");
+        hint.set_visible(false);
+        hint.set_tooltip_text(Some("systemd ist nicht erreichbar oder TM_MOCK=1 ist gesetzt"));
         bar.append(&chips);
+        bar.append(&hint);
         bar.append(&summary);
         bar.append(&start_btn);
         bar.append(&stop_btn);
-        bar.append(&restart_btn);
+        bar.append(&enable_btn);
+        bar.append(&refresh_btn);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("page");
@@ -357,6 +373,9 @@ impl ServicesView {
             start_btn: start_btn.clone(),
             stop_btn: stop_btn.clone(),
             restart_btn: restart_btn.clone(),
+            enable_btn: enable_btn.clone(),
+            refresh_btn: refresh_btn.clone(),
+            hint,
             summary,
             toast: Box::new(toast),
             expanded_once: Cell::new(false),
@@ -414,6 +433,27 @@ impl ServicesView {
                 }
             });
         }
+        {
+            let t = Rc::downgrade(&this);
+            refresh_btn.connect_clicked(move |_| {
+                if let Some(t) = t.upgrade() {
+                    t.reload();
+                }
+            });
+        }
+        {
+            let t = Rc::downgrade(&this);
+            enable_btn.connect_clicked(move |b| {
+                if let Some(t) = t.upgrade() {
+                    let action = if b.label().as_deref() == Some("Aktivieren") {
+                        Action::Enable
+                    } else {
+                        Action::Disable
+                    };
+                    t.act(action);
+                }
+            });
+        }
         for (btn, action) in [
             (&start_btn, Action::Start),
             (&stop_btn, Action::Stop),
@@ -467,6 +507,15 @@ impl ServicesView {
         self.start_btn.set_sensitive(start);
         self.stop_btn.set_sensitive(stop);
         self.restart_btn.set_sensitive(sel.is_some());
+        match &sel {
+            Some(r) => {
+                let disabled = r.service().unit_file == "disabled";
+                self.enable_btn
+                    .set_label(if disabled { "Aktivieren" } else { "Deaktivieren" });
+                self.enable_btn.set_sensitive(true);
+            }
+            None => self.enable_btn.set_sensitive(false),
+        }
     }
 
     fn act(self: &Rc<Self>, action: Action) {
@@ -485,6 +534,8 @@ impl ServicesView {
                 Action::Start => actions::ServiceAction::Start,
                 Action::Stop => actions::ServiceAction::Stop,
                 Action::Restart => actions::ServiceAction::Restart,
+                Action::Enable => actions::ServiceAction::Enable,
+                Action::Disable => actions::ServiceAction::Disable,
             };
             let res = actions::service(mapped, scope, d.name.clone()).await;
             let Some(t) = t.upgrade() else {
@@ -496,8 +547,12 @@ impl ServicesView {
                         Action::Start => "gestartet",
                         Action::Stop => "gestoppt",
                         Action::Restart => "neu gestartet",
+                        Action::Enable => "aktiviert",
+                        Action::Disable => "deaktiviert",
                     };
                     (t.toast)(format!("{} {verb}", d.name));
+                    // systemd braucht einen Moment, bis der neue Zustand sichtbar ist.
+                    glib::timeout_future(Duration::from_secs(1)).await;
                     t.reload();
                 }
                 Err(e) => (t.toast)(format!("{}: {}", d.name, describe(&e))),
@@ -505,16 +560,27 @@ impl ServicesView {
         });
     }
 
+    /// Lädt die Dienste im Hintergrund (blockierende D-Bus-Aufrufe).
     pub fn reload(self: &Rc<Self>) {
-        match services::list(ServiceScope::System) {
-            Ok(list) => *self.system.borrow_mut() = list,
-            Err(e) => (self.toast)(format!("Systemdienste: {}", describe(&e))),
-        }
-        match services::list(ServiceScope::User) {
-            Ok(list) => *self.user.borrow_mut() = list,
-            Err(e) => (self.toast)(format!("Benutzerdienste: {}", describe(&e))),
-        }
-        self.rebuild();
+        let t = Rc::downgrade(self);
+        self.refresh_btn.set_sensitive(false);
+        glib::spawn_future_local(async move {
+            let lists = actions::service_lists().await;
+            let Some(t) = t.upgrade() else {
+                return;
+            };
+            t.refresh_btn.set_sensitive(true);
+            match lists.system {
+                Ok(list) => *t.system.borrow_mut() = list,
+                Err(e) => (t.toast)(format!("Systemdienste: {}", describe(&e))),
+            }
+            match lists.user {
+                Ok(list) => *t.user.borrow_mut() = list,
+                Err(e) => (t.toast)(format!("Benutzerdienste: {}", describe(&e))),
+            }
+            t.hint.set_visible(lists.mock);
+            t.rebuild();
+        });
     }
 
     fn rebuild(self: &Rc<Self>) {
