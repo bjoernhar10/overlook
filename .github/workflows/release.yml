@@ -260,9 +260,37 @@ jobs:
           pacman -U --noconfirm ./dist/*.pkg.tar.zst
           bash scripts/smoke-test.sh "${{ needs.meta.outputs.version }}"
 
+  checksums:
+    name: Generate SHA256SUMS
+    needs: [meta, test-deb, test-rpm, test-arch]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-deb
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-rpm
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-arch
+          path: release-assets
+      - name: Compute SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum *.deb *.rpm *.pkg.tar.zst > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/SHA256SUMS
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: [meta, test-deb, test-rpm, test-arch]
+    needs: [meta, checksums]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
@@ -278,11 +306,14 @@ jobs:
         with:
           name: pkg-arch
           path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets
 
-      - name: Generate SHA256SUMS and release notes
+      - name: Prepare release notes
         run: |
           cd release-assets
-          sha256sum *.deb *.rpm *.pkg.tar.zst > SHA256SUMS
           cat SHA256SUMS
           DEB_FILE="$(ls *.deb)"
           RPM_FILE="$(ls *.rpm)"
