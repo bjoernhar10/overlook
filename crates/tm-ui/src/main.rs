@@ -13,6 +13,7 @@ mod history;
 mod performance;
 mod row;
 mod services;
+mod theme;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -32,7 +33,6 @@ use performance::PerformanceView;
 use services::ServicesView;
 
 const APP_ID: &str = "io.github.bjoernhar10.Overlook";
-const STYLE: &str = include_str!("style.css");
 
 #[derive(Clone, Debug)]
 struct Options {
@@ -106,7 +106,10 @@ struct App {
 
 fn load_css() {
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(STYLE);
+    provider.connect_parsing_error(|_, section, error| {
+        eprintln!("CSS-Fehler in {}: {}", section.to_str(), error);
+    });
+    provider.load_from_string(&theme::css());
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
@@ -146,6 +149,7 @@ impl SimpleComponent for App {
 
         let tabs_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         tabs_box.add_css_class("tabs");
+        tabs_box.set_overflow(gtk::Overflow::Hidden);
         let t_perf = gtk::ToggleButton::with_label("Leistung");
         let t_apps = gtk::ToggleButton::with_label("Apps");
         let t_services = gtk::ToggleButton::with_label("Dienste");

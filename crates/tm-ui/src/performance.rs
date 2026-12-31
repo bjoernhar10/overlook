@@ -182,6 +182,7 @@ impl PerformanceView {
 
         let facts = gtk::Box::new(gtk::Orientation::Vertical, 0);
         facts.add_css_class("facts");
+        facts.set_overflow(gtk::Overflow::Hidden);
         facts.set_size_request(268, -1);
         facts.set_hexpand(false);
         facts.set_valign(gtk::Align::Start);
@@ -261,6 +262,7 @@ impl PerformanceView {
     fn make_card(self: &Rc<Self>, d: &Device) -> Card {
         let button = gtk::Button::new();
         button.add_css_class("device-card");
+        button.set_overflow(gtk::Overflow::Hidden);
         button.set_has_frame(false);
         button.set_hexpand(false);
         button.set_tooltip_text(Some(&format!("{}\n{}", d.title, d.subtitle)));
@@ -437,6 +439,8 @@ impl PerformanceView {
                 area.set_hexpand(true);
                 let s2 = spec.clone();
                 area.set_draw_func(move |_, cr, w, h| {
+                    let _ = cr.save();
+                    graph::clip_core(cr, f64::from(w), f64::from(h));
                     let spec = s2.borrow();
                     if let Some(series) = spec.series.first() {
                         graph::draw_spark(
@@ -448,8 +452,10 @@ impl PerformanceView {
                             spec.scale,
                         );
                     }
+                    let _ = cr.restore();
                 });
                 area.add_css_class("core-graph");
+                area.set_overflow(gtk::Overflow::Hidden);
                 cell.append(&label);
                 cell.append(&area);
                 if let Some(r) = &row {

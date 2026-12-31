@@ -264,7 +264,7 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
     let pw = (w - left - right).max(10.0);
     let ph = (h - top - bottom).max(10.0);
 
-    rounded_rect(cr, left, top, pw, ph, 6.0);
+    rounded_rect(cr, left, top, pw, ph, f64::from(crate::theme::RADIUS_PANEL));
     cr.set_source_rgb(PANEL.0, PANEL.1, PANEL.2);
     let _ = cr.fill_preserve();
     cr.clip();
@@ -324,7 +324,14 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
     cr.reset_clip();
 
     // Rahmen
-    rounded_rect(cr, left + 0.5, top + 0.5, pw - 1.0, ph - 1.0, 6.0);
+    rounded_rect(
+        cr,
+        left + 0.5,
+        top + 0.5,
+        pw - 1.0,
+        ph - 1.0,
+        f64::from(crate::theme::RADIUS_PANEL) - 0.5,
+    );
     cr.set_source_rgb(GRID.0, GRID.1, GRID.2);
     cr.set_line_width(1.0);
     let _ = cr.stroke();
@@ -346,6 +353,16 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
     let mw = cr.text_extents(mid).map(|e| e.width()).unwrap_or(0.0);
     text(cr, mid, left + pw / 2.0 - mw / 2.0, base, false);
     text(cr, "jetzt", left + pw, base, true);
+}
+
+/// Schneidet die Mini-Graphen der Prozessorkerne auf ihre abgerundeten Ecken zu.
+pub fn clip_core(cr: &Context, w: f64, h: f64) {
+    let radius = f64::from(crate::theme::RADIUS_SMALL)
+        .min(w / 2.0)
+        .min(h / 2.0)
+        .max(0.0);
+    rounded_rect(cr, 0.0, 0.0, w, h, radius);
+    cr.clip();
 }
 
 pub fn draw_spark(cr: &Context, w: f64, h: f64, values: &[Option<f64>], color: Rgb, scale: Scale) {

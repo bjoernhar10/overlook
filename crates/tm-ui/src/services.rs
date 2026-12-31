@@ -340,10 +340,11 @@ impl ServicesView {
 
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_child(Some(&view));
-        view.set_margin_end(24);
         scroll.set_vexpand(true);
         scroll.set_hexpand(true);
         scroll.add_css_class("table-scroll");
+        scroll.set_overflow(gtk::Overflow::Hidden);
+        view.set_overflow(gtk::Overflow::Hidden);
 
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Dienste suchen"));

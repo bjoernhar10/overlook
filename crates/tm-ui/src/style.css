@@ -1,5 +1,14 @@
 /* Catppuccin Mocha – ruhige Flächen, ein Akzent, Farbe nur in den Graphen. */
 
+/*
+ * Radien werden zentral in theme.rs definiert und beim Laden eingesetzt.
+ * panel:   Graphen, Kennzahlen, Tabellen, Dialoge, Popovers
+ * item:    Seitenleiste, Listenzeilen, Ansichtswechsler
+ * control: Schaltflächen, Eingabefelder, Dropdowns, Filter
+ * small:   Tooltips, Badges, Mini-Graphen
+ * none:    bündige innere Elemente, die der äußere Container zuschneidet
+ */
+
 @define-color tm_crust #11111b;
 @define-color tm_mantle #181825;
 @define-color tm_base #1e1e2e;
@@ -46,8 +55,8 @@ windowcontrols button {
 /* Tab-Umschalter */
 .tabs {
   background-color: @tm_crust;
-  border-radius: 10px;
-  padding: 3px;
+  border-radius: var(--radius-item);
+  padding: 2px;
 }
 
 .tabs button {
@@ -55,7 +64,7 @@ windowcontrols button {
   border: none;
   box-shadow: none;
   color: @tm_subtext;
-  border-radius: 8px;
+  border-radius: var(--radius-small);
   padding: 4px 16px;
   min-height: 26px;
   font-weight: 500;
@@ -82,7 +91,7 @@ headerbar button.icon-button {
   border: none;
   box-shadow: none;
   color: @tm_subtext;
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   min-width: 32px;
   min-height: 32px;
   padding: 0;
@@ -111,7 +120,7 @@ entry, searchentry, .search-entry {
   background-color: @tm_base;
   color: @tm_text;
   border: 1px solid alpha(@tm_text, 0.10);
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   min-height: 32px;
   caret-color: @tm_accent;
 }
@@ -141,7 +150,7 @@ button.device-card {
   background: none;
   border: 1px solid transparent;
   box-shadow: none;
-  border-radius: 10px;
+  border-radius: var(--radius-item);
   padding: 3px 12px 3px 8px;
   min-height: 52px;
   transition: background-color 120ms ease;
@@ -163,7 +172,7 @@ button.device-card:focus-visible {
 
 .card-accent {
   background-color: transparent;
-  border-radius: 2px;
+  border-radius: var(--radius-none);
   margin: 6px 0;
 }
 
@@ -237,13 +246,13 @@ button.device-card.selected .card-value {
 .core-graph {
   background-color: @tm_mantle;
   border: 1px solid alpha(@tm_text, 0.06);
-  border-radius: 6px;
+  border-radius: var(--radius-small);
 }
 
 .facts {
   background-color: @tm_mantle;
   border: 1px solid alpha(@tm_text, 0.06);
-  border-radius: 12px;
+  border-radius: var(--radius-panel);
   padding: 4px 16px;
 }
 
@@ -269,6 +278,13 @@ button.device-card.selected .card-value {
 /* Tabellen */
 .table-scroll {
   background-color: @tm_base;
+  border: 1px solid alpha(@tm_text, 0.08);
+  border-radius: var(--radius-panel);
+  margin: 12px;
+}
+
+columnview, columnview listview {
+  border-radius: var(--radius-panel);
 }
 
 columnview {
@@ -287,7 +303,7 @@ columnview > header > button {
   border: none;
   border-bottom: 1px solid alpha(@tm_text, 0.06);
   padding: 8px 12px;
-  border-radius: 0;
+  border-radius: var(--radius-none);
 }
 
 columnview > header > button:hover {
@@ -297,7 +313,7 @@ columnview > header > button:hover {
 columnview listview > row {
   padding: 0 4px;
   min-height: 34px;
-  border-radius: 8px;
+  border-radius: var(--radius-item);
   margin: 1px 8px;
 }
 
@@ -366,7 +382,7 @@ button.action {
   background-color: @tm_surface0;
   color: @tm_text;
   border: 1px solid alpha(@tm_text, 0.06);
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   box-shadow: none;
   padding: 6px 14px;
   min-height: 30px;
@@ -394,7 +410,7 @@ button.chip {
   background-color: transparent;
   color: @tm_subtext;
   border: 1px solid alpha(@tm_text, 0.10);
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   box-shadow: none;
   padding: 4px 12px;
   min-height: 28px;
@@ -415,11 +431,12 @@ popover contents {
   background-color: @tm_mantle;
   color: @tm_text;
   border: 1px solid alpha(@tm_text, 0.08);
-  border-radius: 10px;
+  border-radius: var(--radius-panel);
+  padding: 4px;
 }
 
 popover modelbutton {
-  border-radius: 6px;
+  border-radius: var(--radius-small);
   color: @tm_text;
 }
 
@@ -430,6 +447,8 @@ popover modelbutton:hover {
 toast {
   background-color: @tm_surface0;
   color: @tm_text;
+  border-radius: var(--radius-panel);
+  padding: 4px 12px;
 }
 
 window.dialog, dialog {
@@ -439,7 +458,7 @@ window.dialog, dialog {
 
 scrollbar slider {
   background-color: alpha(@tm_text, 0.18);
-  border-radius: 4px;
+  border-radius: var(--radius-small);
   min-width: 6px;
 }
 
@@ -454,7 +473,10 @@ columnview cell {
 
 .unit-kind {
   font-size: 11px;
-  color: @tm_overlay;
+  color: @tm_subtext;
+  background-color: alpha(@tm_text, 0.06);
+  border-radius: var(--radius-small);
+  padding: 1px 5px;
 }
 
 .hint {
@@ -467,7 +489,7 @@ dropdown.kind-drop > button {
   background-color: transparent;
   color: @tm_subtext;
   border: 1px solid alpha(@tm_text, 0.10);
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   box-shadow: none;
   min-height: 28px;
   padding: 2px 8px;
@@ -475,4 +497,100 @@ dropdown.kind-drop > button {
 
 dropdown.kind-drop > button:hover {
   background-color: alpha(@tm_text, 0.05);
+}
+
+/* Einheitliche Radien für weitere Standard-Widgets */
+:root {
+  --window-radius: var(--radius-panel);
+}
+
+button {
+  border-radius: var(--radius-control);
+}
+
+windowcontrols > button,
+windowcontrols > button > image,
+windowcontrols > button:hover > image,
+windowcontrols > button:active > image {
+  border-radius: var(--radius-control);
+}
+
+searchentry > text,
+entry > text {
+  border-radius: var(--radius-none);
+}
+
+entry image,
+searchentry image {
+  border-radius: var(--radius-small);
+}
+
+dropdown > button {
+  border-radius: var(--radius-control);
+}
+
+popover > contents {
+  border-radius: var(--radius-panel);
+}
+
+popover.menu > contents {
+  padding: 0;
+}
+
+popover.menu > contents > stack > box,
+popover.menu > contents > scrolledwindow > viewport > stack > box {
+  padding: 4px;
+}
+
+popover modelbutton,
+popover.menu modelbutton,
+popover listview > row,
+popover list > row,
+popover.menu list > row,
+popover.menu listview > row {
+  border-radius: var(--radius-small);
+}
+
+popover.menu modelbutton:hover,
+popover.menu modelbutton:selected,
+popover listview > row:hover,
+popover listview > row:selected {
+  background-color: @tm_surface0;
+  color: @tm_text;
+}
+
+tooltip {
+  background-color: @tm_surface0;
+  color: @tm_text;
+  border: 1px solid alpha(@tm_text, 0.10);
+  border-radius: var(--radius-small);
+}
+
+floating-sheet > sheet,
+dialog-host > dialog.alert sheet,
+window.dialog.message.csd:not(.solid-csd),
+window.messagedialog.csd:not(.solid-csd),
+window.dialog-window.alert.csd:not(.solid-csd) {
+  border-radius: var(--radius-panel);
+}
+
+dialog-host > dialog.alert sheet .body-scrolled-window > viewport,
+window.dialog-window.alert .body-scrolled-window > viewport {
+  border-radius: var(--radius-panel);
+}
+
+window.messagedialog .response-area > button,
+dialog.alert .response-area > button,
+dialog button,
+window.dialog button {
+  border-radius: var(--radius-control);
+}
+
+window.about .main-page .app-version,
+dialog.about .main-page .app-version {
+  border-radius: var(--radius-small);
+}
+
+toast button {
+  border-radius: var(--radius-small);
 }
