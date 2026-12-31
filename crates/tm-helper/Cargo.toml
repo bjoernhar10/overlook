@@ -1,0 +1,14 @@
+[package]
+name = "tm-helper"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tm-helper"
+path = "src/main.rs"
+
+[dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["signal", "process"] }

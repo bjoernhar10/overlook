@@ -3,8 +3,8 @@ resolver = "2"
 members = [
     "crates/tm-core",
     "crates/tm-cli",
+    "crates/tm-helper",
     # crates/tm-ui (GTK4-Oberfläche, Lukas) hier ergänzen, sobald das Crate existiert.
-    # crates/tm-helper (privilegierte Aktionen, Paul) folgt später.
 ]
 
 [workspace.package]
