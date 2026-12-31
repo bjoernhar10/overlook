@@ -1,0 +1,13 @@
+[package]
+name = "tm-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tm-cli"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+tm-core = { path = "../tm-core" }

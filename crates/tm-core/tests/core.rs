@@ -1,0 +1,155 @@
+use std::collections::HashSet;
+use std::time::Duration;
+
+use tm_core::*;
+
+const FIXTURE: &str = include_str!("../fixtures/snapshot.json");
+
+#[test]
+fn fixture_matches_mock_snapshot() {
+    let fixture: Snapshot =
+        serde_json::from_str(FIXTURE).expect("Fixture ist kein gültiger Snapshot");
+    let mock = mock_snapshot();
+    assert_eq!(fixture, mock);
+    assert_eq!(
+        FIXTURE,
+        serde_json::to_string_pretty(&mock).unwrap() + "\n",
+        "Fixture neu erzeugen: cargo run -q -p tm-cli -- --mock > crates/tm-core/fixtures/snapshot.json"
+    );
+}
+
+#[test]
+fn serde_roundtrip() {
+    let snapshot = mock_snapshot();
+    let json = serde_json::to_string(&snapshot).unwrap();
+    let decoded: Snapshot = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, snapshot);
+
+    for scope in [ServiceScope::System, ServiceScope::User] {
+        let list = services::list(scope).unwrap();
+        let json = serde_json::to_string(&list).unwrap();
+        let decoded: Vec<ServiceInfo> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, list);
+        let decoded_scope: ServiceScope =
+            serde_json::from_str(&serde_json::to_string(&scope).unwrap()).unwrap();
+        assert_eq!(decoded_scope, scope);
+    }
+}
+
+#[test]
+fn service_filters() {
+    let filters = [
+        ServiceFilter::Running,
+        ServiceFilter::Failed,
+        ServiceFilter::Stopped,
+        ServiceFilter::Disabled,
+    ];
+    let service = |active: &str, sub: &str, file: &str| ServiceInfo {
+        name: "test.service".into(),
+        description: "Test".into(),
+        active_state: active.into(),
+        sub_state: sub.into(),
+        unit_file_state: file.into(),
+        pid: None,
+        mem_bytes: None,
+    };
+    let cases = [
+        (
+            service("active", "running", "enabled"),
+            [true, false, false, false],
+        ),
+        (
+            service("failed", "failed", "enabled"),
+            [false, true, false, false],
+        ),
+        (
+            service("inactive", "dead", "enabled"),
+            [false, false, true, false],
+        ),
+        (
+            service("inactive", "dead", "disabled"),
+            [false, false, true, true],
+        ),
+        (
+            service("active", "running", "disabled"),
+            [true, false, false, true],
+        ),
+        (
+            service("active", "exited", "static"),
+            [false, false, false, false],
+        ),
+        (
+            service("activating", "start", "enabled"),
+            [false, false, false, false],
+        ),
+    ];
+    for (svc, expected) in cases {
+        for (filter, want) in filters.iter().zip(expected) {
+            assert_eq!(svc.matches(*filter), want, "{filter:?} für {svc:?}");
+        }
+    }
+}
+
+#[test]
+fn mock_data_is_consistent() {
+    let s = mock_snapshot();
+    assert_eq!(s.cpu.per_core_pct.len(), usize::from(s.cpu.threads));
+    assert_eq!(s.mem.used_bytes + s.mem.available_bytes, s.mem.total_bytes);
+
+    let mut ids = vec![s.cpu.id.as_str(), s.mem.id.as_str()];
+    ids.extend(s.disks.iter().map(|d| d.id.as_str()));
+    ids.extend(s.nets.iter().map(|n| n.id.as_str()));
+    ids.extend(s.gpus.iter().map(|g| g.id.as_str()));
+    ids.extend(s.fans.iter().map(|f| f.id.as_str()));
+    assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+
+    let pids: HashSet<i32> = s.processes.iter().map(|p| p.pid).collect();
+    assert_eq!(pids.len(), s.processes.len());
+    for p in &s.processes {
+        assert!(
+            p.ppid == 0 || pids.contains(&p.ppid),
+            "fehlender Elternprozess für {}",
+            p.pid
+        );
+    }
+}
+
+#[test]
+fn sampler_delivers_varying_snapshots() {
+    let rx = Sampler::spawn(Duration::from_millis(5));
+    let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(first.cpu, mock_snapshot().cpu);
+    assert_ne!(first.cpu.per_core_pct, second.cpu.per_core_pct);
+    assert_eq!(first.cpu.id, second.cpu.id);
+    assert_eq!(first.fans[0].rpm, Some(0));
+    assert_eq!(second.gpus[0].enc_pct, None);
+}
+
+#[test]
+fn unimplemented_actions_return_unsupported() {
+    assert_eq!(procs::terminate(1234), Err(ActionError::Unsupported));
+    assert_eq!(procs::kill(1234), Err(ActionError::Unsupported));
+    assert_eq!(procs::kill_privileged(1234), Err(ActionError::Unsupported));
+    let scope = ServiceScope::System;
+    assert_eq!(
+        services::start(scope, "test.service"),
+        Err(ActionError::Unsupported)
+    );
+    assert_eq!(
+        services::stop(scope, "test.service"),
+        Err(ActionError::Unsupported)
+    );
+    assert_eq!(
+        services::restart(scope, "test.service"),
+        Err(ActionError::Unsupported)
+    );
+}
+
+#[test]
+fn snapshot_json_helpers() {
+    let snapshot = mock_snapshot();
+    let json = snapshot.to_json_pretty().unwrap();
+    assert_eq!(Snapshot::from_json(&json).unwrap(), snapshot);
+    assert!(Snapshot::from_json("{}").is_err());
+}
