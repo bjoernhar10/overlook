@@ -32,7 +32,7 @@ overlook --help >/dev/null
 echo "==> Checking overlook-cli --mock..."
 mock_json="$(overlook-cli --mock)"
 printf '%s' "$mock_json" | grep -q '"cpu"'
-printf '%s' "$mock_json" | grep -q '"memory"'
+printf '%s' "$mock_json" | grep -q '"mem"'
 
 echo "==> Checking /usr/lib/overlook/tm-helper invocation..."
 set +e
