@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Task Manager
+Comment=Monitor system performance and manage processes and services
+Comment[de]=Systemleistung überwachen sowie Prozesse und Dienste verwalten
+Exec=linux-taskmanager
+Icon=io.github.bjoernhar10.TaskManager
+Terminal=false
+Categories=System;Monitor;

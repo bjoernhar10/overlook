@@ -1,0 +1,40 @@
+# Maintainer: Linux Task Manager contributors
+
+pkgname=linux-taskmanager
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Task manager for Linux with performance monitoring, processes and systemd services"
+arch=('x86_64' 'aarch64')
+url="https://github.com/bjoernhar10/linux-taskmanager"
+license=('GPL-3.0-or-later')
+depends=('gtk4' 'libadwaita' 'polkit' 'systemd-libs')
+makedepends=('rust' 'cargo')
+source=("${pkgname}::git+${url}.git#tag=v${pkgver}")
+sha256sums=('SKIP')
+
+# Die GTK4-Oberfläche (crates/tm-ui) kommt von Lukas. Für ein vollständiges
+# Paket muss dieses Crate im Workspace enthalten sein.
+_ui_binary=tm-ui
+
+prepare() {
+  cd "$pkgname"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname"
+  export CARGO_TARGET_DIR="$srcdir/$pkgname/target"
+  cargo build --release --locked --workspace
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 "target/release/$_ui_binary" "$pkgdir/usr/bin/linux-taskmanager"
+  install -Dm755 target/release/tm-helper "$pkgdir/usr/lib/linux-taskmanager/tm-helper"
+  install -Dm755 target/release/tm-cli "$pkgdir/usr/bin/tm-cli"
+  install -Dm644 packaging/polkit/io.github.bjoernhar10.taskmanager.policy \
+    "$pkgdir/usr/share/polkit-1/actions/io.github.bjoernhar10.taskmanager.policy"
+  install -Dm644 packaging/linux/io.github.bjoernhar10.TaskManager.desktop \
+    "$pkgdir/usr/share/applications/io.github.bjoernhar10.TaskManager.desktop"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
