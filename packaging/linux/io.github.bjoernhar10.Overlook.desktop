@@ -1,9 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=Task Manager
+Name=Overlook
+GenericName=Task Manager
+GenericName[de]=Task-Manager
 Comment=Monitor system performance and manage processes and services
 Comment[de]=Systemleistung überwachen sowie Prozesse und Dienste verwalten
-Exec=linux-taskmanager
-Icon=io.github.bjoernhar10.TaskManager
+Exec=overlook
+Icon=io.github.bjoernhar10.Overlook
 Terminal=false
 Categories=System;Monitor;

@@ -1,4 +1,4 @@
-//! Backend des Linux Task Managers.
+//! Backend des Overlook.
 
 pub mod api;
 pub mod apps;

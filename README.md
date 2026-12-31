@@ -1,4 +1,4 @@
-# Linux Task Manager
+# Overlook
 
 Übersichtlicher Task-Manager für Linux (Arch Linux, KDE Plasma) mit Leistungsanzeige für CPU, RAM, Laufwerke, Netzwerk, GPUs und Lüfter sowie Verwaltung von Prozessen und systemd-Diensten. Die Oberfläche wird mit GTK4 umgesetzt.
 
@@ -44,22 +44,22 @@ cargo build --release --locked -p tm-core -p tm-cli -p tm-helper
 Manuelle Installation des Backends:
 
 ```sh
-sudo install -Dm755 target/release/tm-cli /usr/bin/linux-taskmanager-cli
-sudo install -Dm755 target/release/tm-helper /usr/lib/linux-taskmanager/tm-helper
-sudo install -Dm644 packaging/polkit/io.github.bjoernhar10.taskmanager.policy \
-  /usr/share/polkit-1/actions/io.github.bjoernhar10.taskmanager.policy
-sudo install -Dm644 packaging/linux/io.github.bjoernhar10.TaskManager.desktop \
-  /usr/share/applications/io.github.bjoernhar10.TaskManager.desktop
+sudo install -Dm755 target/release/tm-cli /usr/bin/overlook-cli
+sudo install -Dm755 target/release/tm-helper /usr/lib/overlook/tm-helper
+sudo install -Dm644 packaging/polkit/io.github.bjoernhar10.overlook.policy \
+  /usr/share/polkit-1/actions/io.github.bjoernhar10.overlook.policy
+sudo install -Dm644 packaging/linux/io.github.bjoernhar10.Overlook.desktop \
+  /usr/share/applications/io.github.bjoernhar10.Overlook.desktop
 ```
 
-Der Helper muss unter `/usr/lib/linux-taskmanager/tm-helper` liegen und root gehören.
+Der Helper muss unter `/usr/lib/overlook/tm-helper` liegen und root gehören.
 Er wird über `pkexec` gestartet; die polkit-Policy bezieht sich über
 `org.freedesktop.policykit.exec.path` genau auf diesen Pfad. Der Helper selbst
 braucht kein setuid-Bit. Nur Debug- und Test-Builds berücksichtigen die
 Umgebungsvariable `TM_HELPER_PATH`; Release-Builds verwenden immer den festen Pfad.
 
 Mit eingebundener Oberfläche wird zusätzlich `target/release/tm-ui` als
-`/usr/bin/linux-taskmanager` installiert.
+`/usr/bin/overlook` installiert.
 
 Arch-Paket bauen und installieren:
 
@@ -71,7 +71,7 @@ makepkg -si
 Das PKGBUILD lädt das Repository am Tag `v$pkgver` und benötigt die Oberfläche
 `crates/tm-ui`.
 
-TODO: Das Icon `io.github.bjoernhar10.TaskManager` wird vom UI-/Design-Team
+TODO: Das Icon `io.github.bjoernhar10.Overlook` wird vom UI-/Design-Team
 erstellt und muss anschließend noch in die Installation aufgenommen werden.
 
 ## Entwicklung

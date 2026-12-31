@@ -12,7 +12,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 license = "GPL-3.0-or-later"
-repository = "https://github.com/bjoernhar10/linux-taskmanager"
+repository = "https://github.com/bjoernhar10/overlook"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

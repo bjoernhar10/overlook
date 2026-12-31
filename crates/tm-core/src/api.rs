@@ -139,7 +139,7 @@ pub mod procs {
     use crate::error::ActionError;
 
     /// Standardpfad des Helpers, wie von der polkit-Policy (exec.path) erwartet.
-    pub const DEFAULT_HELPER_PATH: &str = "/usr/lib/linux-taskmanager/tm-helper";
+    pub const DEFAULT_HELPER_PATH: &str = "/usr/lib/overlook/tm-helper";
 
     /// Signal für das Beenden eines Prozesses.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
