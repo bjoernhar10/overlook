@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Overlook</title>
+  <rect x="4" y="4" width="120" height="120" rx="16" fill="#45475a"/>
+  <rect x="7" y="7" width="114" height="114" rx="13" fill="#1e1e2e"/>
+  <path d="M22 88 L44 66 L60 78 L82 46 L106 32 L106 102 L22 102 Z" fill="#89b4fa" fill-opacity="0.2"/>
+  <path d="M22 88 L44 66 L60 78 L82 46 L106 32" fill="none" stroke="#89b4fa" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
