@@ -1,0 +1,180 @@
+//! Echte Datenerfassung aus /proc und /sys.
+//!
+//! Alle Collectoren lesen aus einem [SysRoot], damit Tests gegen synthetische
+//! Verzeichnisbäume laufen können. Fehlende Dateien führen nie zu einem Panic,
+//! sondern zu leeren Listen oder None.
+
+pub mod cpu;
+pub mod disk;
+pub mod mem;
+pub mod net;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::mock::mock_snapshot;
+use crate::model::Snapshot;
+
+/// Wurzelpfade für /proc und /sys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SysRoot {
+    pub proc: PathBuf,
+    pub sys: PathBuf,
+}
+
+impl SysRoot {
+    /// Das laufende System (/proc, /sys).
+    pub fn system() -> Self {
+        Self::from_root("/")
+    }
+
+    /// Ein Wurzelverzeichnis, das proc/ und sys/ enthält, z. B. / oder
+    /// tests/fixtures/sysroot/basic.
+    pub fn from_root(root: impl AsRef<Path>) -> Self {
+        let root = root.as_ref();
+        Self {
+            proc: root.join("proc"),
+            sys: root.join("sys"),
+        }
+    }
+
+    /// true, wenn dies das laufende System ist. Nur dann werden Datenquellen
+    /// außerhalb von proc/sys genutzt (Netzwerkadressen, nvidia-smi).
+    pub fn is_system(&self) -> bool {
+        self.proc == Path::new("/proc") && self.sys == Path::new("/sys")
+    }
+}
+
+impl Default for SysRoot {
+    fn default() -> Self {
+        Self::system()
+    }
+}
+
+/// Sammelt Snapshots und merkt sich die vorherigen Zählerstände für Deltas.
+///
+/// Prozesse sind in M2 noch Beispieldaten; die echte Prozesserfassung folgt in M3.
+pub struct Collector {
+    root: SysRoot,
+    cpu: cpu::CpuCollector,
+    disk: disk::DiskCollector,
+    net: net::NetCollector,
+}
+
+impl Collector {
+    /// Collector für das laufende System.
+    pub fn new() -> Self {
+        Self::with_root(SysRoot::system())
+    }
+
+    /// Collector für ein beliebiges Wurzelverzeichnis.
+    pub fn with_root(root: SysRoot) -> Self {
+        Self {
+            cpu: cpu::CpuCollector::new(root.clone()),
+            disk: disk::DiskCollector::new(root.clone()),
+            net: net::NetCollector::new(root.clone()),
+            root,
+        }
+    }
+
+    pub fn root(&self) -> &SysRoot {
+        &self.root
+    }
+
+    /// Liest einen Snapshot. Raten beziehen sich auf den vorherigen Aufruf;
+    /// beim ersten Aufruf sind sie 0.
+    pub fn sample(&mut self) -> Snapshot {
+        let now = Instant::now();
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Snapshot {
+            ts_ms,
+            cpu: self.cpu.sample(now),
+            mem: mem::read(&self.root),
+            disks: self.disk.sample(now),
+            nets: self.net.sample(now),
+            gpus: Vec::new(),
+            fans: Vec::new(),
+            processes: mock_snapshot().processes,
+        }
+    }
+}
+
+impl Default for Collector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---- Gemeinsame Hilfsfunktionen -------------------------------------------------
+
+pub(crate) fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn read_u64(path: impl AsRef<Path>) -> Option<u64> {
+    read_trimmed(path)?.parse().ok()
+}
+
+pub(crate) fn read_i64(path: impl AsRef<Path>) -> Option<i64> {
+    read_trimmed(path)?.parse().ok()
+}
+
+/// Einträge eines Verzeichnisses, alphabetisch sortiert. Fehlt es, ist die Liste leer.
+pub(crate) fn list_dir(path: impl AsRef<Path>) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = fs::read_dir(path)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+pub(crate) fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Name des Symlink-Ziels, z. B. xe für device/driver.
+#[allow(dead_code)]
+pub(crate) fn link_name(path: impl AsRef<Path>) -> Option<String> {
+    let target = fs::read_link(path).ok()?;
+    target.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+/// hwmon-Verzeichnisse eines Geräts: dir/hwmon/hwmon*.
+pub(crate) fn hwmon_dirs(dir: &Path) -> Vec<PathBuf> {
+    list_dir(dir.join("hwmon"))
+}
+
+/// Alle hwmon-Geräte unter sys/class/hwmon.
+pub(crate) fn all_hwmon(root: &SysRoot) -> Vec<PathBuf> {
+    list_dir(root.sys.join("class/hwmon"))
+}
+
+/// Sekunden zwischen zwei Zeitpunkten, mindestens 1 ms.
+pub(crate) fn elapsed_secs(prev: Instant, now: Instant) -> f64 {
+    now.saturating_duration_since(prev).as_secs_f64().max(0.001)
+}
+
+pub(crate) fn pct(part: f64, whole: f64) -> f32 {
+    if whole <= 0.0 {
+        0.0
+    } else {
+        ((part / whole) * 100.0).clamp(0.0, 100.0) as f32
+    }
+}
+
+/// Debug-Ausgabe für Fehler einzelner Collectoren.
+pub(crate) fn debug_log(msg: &str) {
+    #[cfg(debug_assertions)]
+    eprintln!("tm-core: {msg}");
+    #[cfg(not(debug_assertions))]
+    let _ = msg;
+}

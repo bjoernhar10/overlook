@@ -1,15 +1,18 @@
 use std::process::ExitCode;
+use std::time::Duration;
 
-use tm_core::{mock_snapshot, services, ServiceScope};
+use tm_core::{mock_snapshot, services, Sampler, ServiceScope};
 
 const USAGE: &str = "Verwendung:
-  tm-cli [--mock]              Einen Beispiel-Snapshot als JSON ausgeben
+  tm-cli                       Echte Messwerte als JSON ausgeben (zwei Messungen im Abstand von 1 s)
+  tm-cli --mock                Einen Beispiel-Snapshot als JSON ausgeben
   tm-cli --services system     Beispielhafte Systemdienste ausgeben
   tm-cli --services user       Beispielhafte Benutzerdienste ausgeben
   tm-cli --help                Diese Hilfe ausgeben";
 
 enum Output {
-    Snapshot,
+    Live,
+    Mock,
     Services(ServiceScope),
     Help,
 }
@@ -17,7 +20,8 @@ enum Output {
 fn parse(args: &[String]) -> Result<Output, String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let scope = match args.as_slice() {
-        [] | ["--mock"] => return Ok(Output::Snapshot),
+        [] => return Ok(Output::Live),
+        ["--mock"] => return Ok(Output::Mock),
         ["-h"] | ["--help"] => return Ok(Output::Help),
         ["--services", scope] => *scope,
         [arg] if arg.starts_with("--services=") => &arg["--services=".len()..],
@@ -32,12 +36,25 @@ fn parse(args: &[String]) -> Result<Output, String> {
     }
 }
 
+fn live_snapshot() -> Result<tm_core::Snapshot, String> {
+    let rx = Sampler::spawn(Duration::from_secs(1));
+    let timeout = Duration::from_secs(10);
+    rx.recv_timeout(timeout)
+        .map_err(|e| format!("Keine Messwerte erhalten: {e}"))?;
+    rx.recv_timeout(timeout)
+        .map_err(|e| format!("Keine Messwerte erhalten: {e}"))
+}
+
 fn run() -> Result<String, (u8, String)> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let output = parse(&args).map_err(|e| (2, format!("{e}\n\n{USAGE}")))?;
     let json = match output {
         Output::Help => return Ok(USAGE.to_owned()),
-        Output::Snapshot => serde_json::to_string_pretty(&mock_snapshot()),
+        Output::Mock => serde_json::to_string_pretty(&mock_snapshot()),
+        Output::Live => {
+            let snapshot = live_snapshot().map_err(|e| (1, e))?;
+            serde_json::to_string_pretty(&snapshot)
+        }
         Output::Services(scope) => {
             let list = services::list(scope).map_err(|e| (1, e.to_string()))?;
             serde_json::to_string_pretty(&list)

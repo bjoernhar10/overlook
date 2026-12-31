@@ -116,7 +116,7 @@ fn mock_data_is_consistent() {
 
 #[test]
 fn sampler_delivers_varying_snapshots() {
-    let rx = Sampler::spawn(Duration::from_millis(5));
+    let rx = Sampler::spawn_mock(Duration::from_millis(5));
     let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(first.cpu, mock_snapshot().cpu);
@@ -152,4 +152,20 @@ fn snapshot_json_helpers() {
     let json = snapshot.to_json_pretty().unwrap();
     assert_eq!(Snapshot::from_json(&json).unwrap(), snapshot);
     assert!(Snapshot::from_json("{}").is_err());
+}
+
+#[test]
+fn real_sampler_starts_with_zero_rates() {
+    let rx = Sampler::spawn(Duration::from_millis(20));
+    let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(first.cpu.total_pct, 0.0);
+    assert!(first.cpu.per_core_pct.iter().all(|v| *v == 0.0));
+    assert!(first
+        .disks
+        .iter()
+        .all(|d| d.read_bps == 0 && d.write_bps == 0));
+    assert!(first.nets.iter().all(|n| n.rx_bps == 0 && n.tx_bps == 0));
+    let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(second.ts_ms >= first.ts_ms);
+    assert_eq!(second.processes, mock_snapshot().processes);
 }

@@ -1,7 +1,7 @@
 //! Öffentliche Schnittstelle für tm-ui und tm-cli.
 //!
 //! Alle Funktionen sind derzeit synchron bzw. threadbasiert und benötigen keine
-//! Async-Runtime. Aktuell werden nur Beispieldaten geliefert.
+//! Async-Runtime. Sampler::spawn liefert echte Messwerte, spawn_mock Beispieldaten.
 
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -21,26 +21,47 @@ impl Sampler {
     /// Der Thread endet, sobald der Empfänger verworfen wird. Liest der Empfänger
     /// zu langsam, wartet der Thread (begrenzter Kanal mit 4 Snapshots).
     ///
-    /// Vorerst liefert der Sampler den Mock-Snapshot mit leicht veränderten Werten.
+    /// Liefert echte Messwerte des laufenden Systems. Raten (CPU-Auslastung,
+    /// Byte/s, busy_pct) beziehen sich auf den vorherigen Tick; der erste Tick
+    /// liefert deshalb Raten von 0. Prozesse sind bis M3 Beispieldaten.
+    /// Fehler einzelner Collectoren lassen das betroffene Feld leer bzw. None.
+    /// Für Beispieldaten siehe [Sampler::spawn_mock].
     /// Den Verlauf (z. B. 60 Sekunden) speichert die UI selbst; Geräte werden über
     /// ihre stabile ID zugeordnet.
     pub fn spawn(interval: Duration) -> Receiver<Snapshot> {
+        Self::spawn_with(interval, false)
+    }
+
+    /// Wie [Sampler::spawn], liefert aber den Mock-Snapshot mit leicht
+    /// veränderten Werten, damit sich Graphen ohne echte Hardware bewegen.
+    pub fn spawn_mock(interval: Duration) -> Receiver<Snapshot> {
+        Self::spawn_with(interval, true)
+    }
+
+    fn spawn_with(interval: Duration, mock: bool) -> Receiver<Snapshot> {
         let (tx, rx) = mpsc::sync_channel(4);
         let interval = interval.max(Duration::from_millis(1));
         thread::Builder::new()
             .name("tm-sampler".into())
             .spawn(move || {
                 let base = mock_snapshot();
+                let mut collector = (!mock).then(crate::collect::Collector::new);
                 let mut tick: u64 = 0;
                 loop {
                     let started = Instant::now();
-                    let mut snapshot = base.clone();
-                    if tick > 0 {
-                        vary(&mut snapshot, tick);
-                    }
-                    if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
-                        snapshot.ts_ms = now.as_millis() as u64;
-                    }
+                    let snapshot = match collector.as_mut() {
+                        Some(c) => c.sample(),
+                        None => {
+                            let mut snapshot = base.clone();
+                            if tick > 0 {
+                                vary(&mut snapshot, tick);
+                            }
+                            if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                                snapshot.ts_ms = now.as_millis() as u64;
+                            }
+                            snapshot
+                        }
+                    };
                     if tx.send(snapshot).is_err() {
                         break;
                     }
