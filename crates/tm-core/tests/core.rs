@@ -26,7 +26,7 @@ fn serde_roundtrip() {
     assert_eq!(decoded, snapshot);
 
     for scope in [ServiceScope::System, ServiceScope::User] {
-        let list = services::list(scope).unwrap();
+        let list = services::list_mock(scope).unwrap();
         let json = serde_json::to_string(&list).unwrap();
         let decoded: Vec<ServiceInfo> = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, list);
@@ -127,20 +127,13 @@ fn sampler_delivers_varying_snapshots() {
 }
 
 #[test]
-fn unimplemented_service_actions_return_unsupported() {
+fn service_actions_reject_invalid_names() {
     let scope = ServiceScope::System;
-    assert_eq!(
-        services::start(scope, "test.service"),
-        Err(ActionError::Unsupported)
-    );
-    assert_eq!(
-        services::stop(scope, "test.service"),
-        Err(ActionError::Unsupported)
-    );
-    assert_eq!(
-        services::restart(scope, "test.service"),
-        Err(ActionError::Unsupported)
-    );
+    let invalid = Err(ActionError::Other("invalid unit name".into()));
+    assert_eq!(services::start(scope, "ssh"), invalid);
+    assert_eq!(services::stop(scope, "bad name.service"), invalid);
+    assert_eq!(services::restart(scope, "../x.service"), invalid);
+    assert_eq!(services::enable(scope, "x.socket"), invalid);
 }
 
 #[test]

@@ -268,38 +268,10 @@ pub mod procs {
     }
 }
 
-/// systemd-Dienste des Systems und des aktuellen Benutzers.
+/// systemd-Dienste des Systems und des aktuellen Benutzers über D-Bus.
 ///
-/// Dienste werden nur bei Bedarf geladen, nicht mit jedem Snapshot. Später läuft
-/// der Zugriff über zbus (systemd-D-Bus-API); Berechtigungsabfragen über polkit
-/// übernimmt systemd selbst. Die Runtime bleibt intern gekapselt.
+/// Dienste werden nur bei Bedarf geladen, nicht mit jedem Snapshot.
+/// Berechtigungsabfragen über polkit übernimmt systemd selbst.
 pub mod services {
-    use crate::error::ActionError;
-    use crate::mock::mock_services;
-    use crate::model::{ServiceInfo, ServiceScope};
-
-    /// Liefert alle Dienste des gewählten Bereichs. Zum Filtern dient
-    /// [ServiceInfo::matches]. Vorerst: Beispieldaten.
-    pub fn list(scope: ServiceScope) -> Result<Vec<ServiceInfo>, ActionError> {
-        Ok(mock_services(scope))
-    }
-
-    /// Startet eine Unit, z. B. NetworkManager.service.
-    /// Vorerst: [ActionError::Unsupported].
-    #[allow(unused_variables)]
-    pub fn start(scope: ServiceScope, name: &str) -> Result<(), ActionError> {
-        Err(ActionError::Unsupported)
-    }
-
-    /// Stoppt eine Unit. Vorerst: [ActionError::Unsupported].
-    #[allow(unused_variables)]
-    pub fn stop(scope: ServiceScope, name: &str) -> Result<(), ActionError> {
-        Err(ActionError::Unsupported)
-    }
-
-    /// Startet eine Unit neu. Vorerst: [ActionError::Unsupported].
-    #[allow(unused_variables)]
-    pub fn restart(scope: ServiceScope, name: &str) -> Result<(), ActionError> {
-        Err(ActionError::Unsupported)
-    }
+    pub use crate::systemd::*;
 }

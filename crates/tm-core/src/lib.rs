@@ -6,6 +6,7 @@ pub mod collect;
 pub mod error;
 pub mod mock;
 pub mod model;
+mod systemd;
 
 pub use api::procs::KillSignal;
 pub use api::*;
