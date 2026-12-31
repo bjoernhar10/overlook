@@ -11,6 +11,10 @@ pub enum ActionError {
     /// Aktion wird (noch) nicht unterstützt.
     #[error("Nicht unterstützt")]
     Unsupported,
+    /// systemd hat den Job beendet, ohne ihn erfolgreich auszuführen.
+    /// Mögliche Werte: failed, dependency, timeout, canceled.
+    #[error("systemd-Job fehlgeschlagen: {result}")]
+    JobFailed { result: String },
     #[error("{0}")]
     Other(String),
 }

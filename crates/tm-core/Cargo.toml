@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 async-io = "2.7.0"
+futures-core = "0.3.34"
 libc = "0.2.192"
 nix = { version = "0.32.0", default-features = false, features = ["signal", "process"] }
 serde.workspace = true

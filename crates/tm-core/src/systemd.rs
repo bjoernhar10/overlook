@@ -23,6 +23,7 @@ const MANAGER_IFACE: &str = "org.freedesktop.systemd1.Manager";
 const SERVICE_IFACE: &str = "org.freedesktop.systemd1.Service";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const JOB_TIMEOUT: Duration = Duration::from_secs(10);
 
 type UnitRow = (
     String,
@@ -295,23 +296,105 @@ async fn list_async(scope: ServiceScope) -> Result<Vec<ServiceInfo>, ActionError
     Ok(merge_units(loaded, files, &props))
 }
 
+/// Ordnet das Ergebnis aus dem Signal JobRemoved einem Aktionsergebnis zu.
+fn map_job_result(result: &str) -> Result<(), ActionError> {
+    match result {
+        // skipped: systemd hat den Job übersprungen, z. B. weil eine Bedingung
+        // der Unit nicht erfüllt war. Das ist kein Fehler.
+        "done" | "skipped" => Ok(()),
+        "failed" | "dependency" | "timeout" | "canceled" => Err(ActionError::JobFailed {
+            result: result.to_string(),
+        }),
+        other => Err(ActionError::Other(format!(
+            "Unbekanntes Ergebnis des systemd-Jobs: {other}"
+        ))),
+    }
+}
+
+/// Wartet auf das Ergebnis eines bestimmten Jobs. Signale anderer Jobs werden ignoriert.
+async fn wait_for_job(
+    signals: &mut zbus::proxy::SignalStream<'_>,
+    job: &OwnedObjectPath,
+    timeout: Duration,
+) -> Result<(), ActionError> {
+    use futures_core::Stream;
+
+    // "/" bedeutet, dass kein Job eingereiht wurde.
+    if job.as_str() == "/" {
+        return Ok(());
+    }
+    let wait = async {
+        loop {
+            let next = std::future::poll_fn(|cx| Pin::new(&mut *signals).poll_next(cx)).await;
+            let Some(msg) = next else {
+                return Err(ActionError::Other(
+                    "Verbindung zu systemd während des Wartens auf den Job beendet".into(),
+                ));
+            };
+            let (_id, path, _unit, result): (u32, OwnedObjectPath, String, String) =
+                msg.body().deserialize().map_err(map_zbus_error)?;
+            if &path == job {
+                return map_job_result(&result);
+            }
+        }
+    };
+    match with_timeout(wait, timeout).await {
+        Some(result) => result,
+        // Der Job läuft noch; systemd führt ihn weiter aus.
+        None => Ok(()),
+    }
+}
+
 async fn unit_action(scope: ServiceScope, name: &str, method: &str) -> Result<(), ActionError> {
     check_name(name)?;
     let conn = connect(scope).await?;
     let mgr = manager(&conn).await?;
+    unit_action_on(&mgr, name, method, JOB_TIMEOUT).await
+}
+
+async fn unit_action_on(
+    mgr: &zbus::Proxy<'_>,
+    name: &str,
+    method: &str,
+    timeout: Duration,
+) -> Result<(), ActionError> {
+    // Vor dem Einreihen abonnieren, damit auch sehr kurze Jobs nicht verloren gehen.
+    let subscribe = async {
+        mgr.call::<_, _, ()>("Subscribe", &()).await?;
+        mgr.receive_signal("JobRemoved").await
+    };
+    let mut signals = match with_timeout(subscribe, CONNECT_TIMEOUT).await {
+        Some(Ok(s)) => s,
+        Some(Err(e)) => return Err(map_zbus_error(e)),
+        None => {
+            return Err(ActionError::Other(
+                "Zeitüberschreitung beim Abonnieren der systemd-Signale".into(),
+            ))
+        }
+    };
     let body = (name, "replace");
+    // Dieser Aufruf kann einen polkit-Dialog enthalten; die Wartezeit dafür
+    // zählt nicht zum anschließenden Timeout des Jobs.
     let call = mgr.call_with_flags::<_, _, OwnedObjectPath>(
         method,
         MethodFlags::ALLOW_INTERACTIVE_AUTH,
         &body,
     );
-    match with_timeout(call, CALL_TIMEOUT).await {
-        Some(Ok(_)) => Ok(()),
-        Some(Err(e)) => Err(map_zbus_error(e)),
-        None => Err(ActionError::Other(
-            "Zeitüberschreitung bei systemd-Aufruf".into(),
-        )),
-    }
+    let job = match with_timeout(call, CALL_TIMEOUT).await {
+        Some(Ok(Some(job))) => job,
+        Some(Ok(None)) => {
+            return Err(ActionError::Other(
+                "systemd hat keinen Job zurückgegeben".into(),
+            ))
+        }
+        Some(Err(e)) => return Err(map_zbus_error(e)),
+        None => {
+            return Err(ActionError::Other(
+                "Zeitüberschreitung bei systemd-Aufruf".into(),
+            ))
+        }
+    };
+    wait_for_job(&mut signals, &job, timeout).await
 }
 
 async fn unit_files_action(
@@ -368,26 +451,43 @@ pub fn list_mock(scope: ServiceScope) -> Result<Vec<ServiceInfo>, ActionError> {
 }
 
 /// Startet eine Unit, z. B. NetworkManager.service.
+///
+/// Wartet nach dem Einreihen bis zu 10 Sekunden auf das Ergebnis des systemd-Jobs.
+/// Die Zeit für eine polkit-Authentifizierung gehört zum Methodenaufruf und zählt
+/// nicht zu diesen 10 Sekunden.
+/// Ist der Job fehlgeschlagen, abgebrochen oder wegen einer Abhängigkeit beendet,
+/// wird [ActionError::JobFailed] geliefert.
+/// Läuft der Job nach 10 Sekunden noch, wird trotzdem Ok geliefert; der Job wird
+/// dabei nicht abgebrochen.
 pub fn start(scope: ServiceScope, name: &str) -> Result<(), ActionError> {
     async_io::block_on(unit_action(scope, name, "StartUnit"))
 }
 
 /// Stoppt eine Unit.
+///
+/// Wartet bis zu 10 Sekunden auf das Job-Ergebnis, siehe [start].
 pub fn stop(scope: ServiceScope, name: &str) -> Result<(), ActionError> {
     async_io::block_on(unit_action(scope, name, "StopUnit"))
 }
 
 /// Startet eine Unit neu.
+///
+/// Wartet bis zu 10 Sekunden auf das Job-Ergebnis, siehe [start].
 pub fn restart(scope: ServiceScope, name: &str) -> Result<(), ActionError> {
     async_io::block_on(unit_action(scope, name, "RestartUnit"))
 }
 
 /// Aktiviert eine Unit (EnableUnitFiles) und lädt systemd neu.
+///
+/// EnableUnitFiles und Reload arbeiten synchron und erzeugen keinen Job.
+/// Die Unit wird dadurch weder gestartet noch gestoppt.
 pub fn enable(scope: ServiceScope, name: &str) -> Result<(), ActionError> {
     async_io::block_on(unit_files_action(scope, name, "EnableUnitFiles"))
 }
 
 /// Deaktiviert eine Unit (DisableUnitFiles) und lädt systemd neu.
+///
+/// Arbeitet synchron ohne Job, siehe [enable].
 pub fn disable(scope: ServiceScope, name: &str) -> Result<(), ActionError> {
     async_io::block_on(unit_files_action(scope, name, "DisableUnitFiles"))
 }
@@ -454,6 +554,24 @@ mod tests {
         assert_eq!(list[2].description, "zeta.service");
         assert_eq!(list[2].pid, None);
         assert_eq!(list[1].unit_file_state, "");
+    }
+
+    #[test]
+    fn maps_job_results() {
+        assert_eq!(map_job_result("done"), Ok(()));
+        assert_eq!(map_job_result("skipped"), Ok(()));
+        for result in ["failed", "dependency", "timeout", "canceled"] {
+            assert_eq!(
+                map_job_result(result),
+                Err(ActionError::JobFailed {
+                    result: result.into()
+                })
+            );
+        }
+        assert!(matches!(
+            map_job_result("unexpected"),
+            Err(ActionError::Other(_))
+        ));
     }
 
     #[test]
@@ -553,5 +671,196 @@ mod tests {
             Err(other) => panic!("unerwarteter Fehler: {other:?}"),
         }
         let _ = list(ServiceScope::User);
+    }
+
+    struct PrivateBus(std::process::Child);
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct FakeSystemd {
+        subscribed: bool,
+        next_id: u32,
+    }
+
+    impl FakeSystemd {
+        async fn enqueue(
+            &mut self,
+            unit: String,
+            mode: String,
+            emitter: zbus::object_server::SignalEmitter<'_>,
+        ) -> OwnedObjectPath {
+            assert_eq!(mode, "replace");
+            self.next_id += 2;
+            let id = self.next_id;
+            let job =
+                OwnedObjectPath::try_from(format!("/org/freedesktop/systemd1/job/{id}")).unwrap();
+            let other =
+                OwnedObjectPath::try_from(format!("/org/freedesktop/systemd1/job/{}", id + 1))
+                    .unwrap();
+            if !self.subscribed {
+                return job;
+            }
+            // Ein fremder Job darf das eigene Ergebnis nicht beeinflussen.
+            Self::job_removed(
+                &emitter,
+                id + 1,
+                other,
+                "other.service".into(),
+                "canceled".into(),
+            )
+            .await
+            .unwrap();
+            let result = unit.split('.').next().unwrap_or("");
+            if result == "slow" {
+                // Simuliert einen länger offenen Authentifizierungsdialog.
+                async_io::Timer::after(Duration::from_millis(350)).await;
+                Self::job_removed(&emitter, id, job.clone(), unit, "done".into())
+                    .await
+                    .unwrap();
+            } else if result != "pending" {
+                // Signal vor der Antwort auf den Methodenaufruf.
+                Self::job_removed(&emitter, id, job.clone(), unit.clone(), result.into())
+                    .await
+                    .unwrap();
+            }
+            job
+        }
+    }
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+    impl FakeSystemd {
+        fn subscribe(&mut self) {
+            self.subscribed = true;
+        }
+
+        async fn start_unit(
+            &mut self,
+            unit: String,
+            mode: String,
+            #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+        ) -> OwnedObjectPath {
+            self.enqueue(unit, mode, emitter).await
+        }
+
+        async fn stop_unit(
+            &mut self,
+            unit: String,
+            mode: String,
+            #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+        ) -> OwnedObjectPath {
+            self.enqueue(unit, mode, emitter).await
+        }
+
+        async fn restart_unit(
+            &mut self,
+            unit: String,
+            mode: String,
+            #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+        ) -> OwnedObjectPath {
+            self.enqueue(unit, mode, emitter).await
+        }
+
+        #[zbus(signal)]
+        async fn job_removed(
+            emitter: &zbus::object_server::SignalEmitter<'_>,
+            id: u32,
+            job: OwnedObjectPath,
+            unit: String,
+            result: String,
+        ) -> zbus::Result<()>;
+    }
+
+    #[test]
+    fn waits_for_matching_job_on_private_bus() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let child = match Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("dbus-daemon nicht vorhanden, Test übersprungen");
+                return;
+            }
+            Err(e) => panic!("dbus-daemon: {e}"),
+        };
+        let mut bus = PrivateBus(child);
+        let mut address = String::new();
+        BufReader::new(bus.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let address = address.trim();
+        assert!(!address.is_empty());
+
+        async_io::block_on(async {
+            let _server = zbus::connection::Builder::address(address)
+                .name(SYSTEMD)
+                .serve_at(
+                    MANAGER_PATH,
+                    FakeSystemd {
+                        subscribed: false,
+                        next_id: 0,
+                    },
+                )
+                .build()
+                .await
+                .unwrap();
+            let client = zbus::connection::Builder::address(address)
+                .build()
+                .await
+                .unwrap();
+            let mgr = manager(&client).await.unwrap();
+            let t = Duration::from_secs(3);
+
+            assert_eq!(
+                unit_action_on(&mgr, "done.service", "StartUnit", t).await,
+                Ok(())
+            );
+            for (unit, method, result) in [
+                ("failed.service", "StopUnit", "failed"),
+                ("dependency.service", "RestartUnit", "dependency"),
+                ("timeout.service", "StartUnit", "timeout"),
+                ("canceled.service", "StopUnit", "canceled"),
+            ] {
+                assert_eq!(
+                    unit_action_on(&mgr, unit, method, t).await,
+                    Err(ActionError::JobFailed {
+                        result: result.into()
+                    })
+                );
+            }
+            assert_eq!(
+                unit_action_on(
+                    &mgr,
+                    "slow.service",
+                    "StartUnit",
+                    Duration::from_millis(200)
+                )
+                .await,
+                Ok(())
+            );
+            let started = std::time::Instant::now();
+            assert_eq!(
+                unit_action_on(
+                    &mgr,
+                    "pending.service",
+                    "StartUnit",
+                    Duration::from_millis(100)
+                )
+                .await,
+                Ok(())
+            );
+            assert!(started.elapsed() >= Duration::from_millis(100));
+            assert!(started.elapsed() < Duration::from_secs(3));
+        });
     }
 }
