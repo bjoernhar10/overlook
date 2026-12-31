@@ -49,6 +49,10 @@ fn main() -> ExitCode {
         eprintln!("Verweigert");
         return ExitCode::from(4);
     }
+    if is_kernel_thread(pid) {
+        eprintln!("Verweigert");
+        return ExitCode::from(4);
+    }
     match kill(Pid::from_raw(pid), signal) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Errno::ESRCH) => {
@@ -64,4 +68,23 @@ fn main() -> ExitCode {
             ExitCode::from(7)
         }
     }
+}
+
+const PF_KTHREAD: u64 = 0x0020_0000;
+
+/// kthreadd (PID 2), Kind von kthreadd (ppid 2) oder PF_KTHREAD in /proc/<pid>/stat.
+fn is_kernel_thread(pid: i32) -> bool {
+    if pid == 2 {
+        return true;
+    }
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(close) = text.rfind(')') else {
+        return false;
+    };
+    let rest: Vec<&str> = text[close + 1..].split_whitespace().collect();
+    let ppid = rest.get(1).and_then(|v| v.parse::<i32>().ok());
+    let flags = rest.get(6).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    ppid == Some(2) || flags & PF_KTHREAD != 0
 }

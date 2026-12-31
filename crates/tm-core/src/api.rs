@@ -138,12 +138,51 @@ pub mod procs {
 
     use crate::error::ActionError;
 
-    /// Standardpfad des Helpers, wie von der polkit-Policy erwartet.
+    /// Standardpfad des Helpers, wie von der polkit-Policy (exec.path) erwartet.
     pub const DEFAULT_HELPER_PATH: &str = "/usr/lib/linux-taskmanager/tm-helper";
 
-    /// PID 1 (init) und der eigene Prozess werden nie beendet.
+    /// Signal für das Beenden eines Prozesses.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum KillSignal {
+        /// SIGTERM: reguläres Beenden.
+        Term,
+        /// SIGKILL: sofortiges Beenden.
+        Kill,
+    }
+
+    impl KillSignal {
+        fn arg(self) -> &'static str {
+            match self {
+                KillSignal::Term => "TERM",
+                KillSignal::Kill => "KILL",
+            }
+        }
+    }
+
+    const PF_KTHREAD: u64 = 0x0020_0000;
+
+    /// Prüft anhand von /proc/<pid>/stat, ob der Prozess ein Kernel-Thread ist:
+    /// kthreadd (PID 2), Elternprozess 2 oder gesetztes PF_KTHREAD.
+    /// Nicht lesbare oder fehlende Dateien gelten nicht als Kernel-Thread.
+    pub(crate) fn is_kernel_thread(pid: i32) -> bool {
+        if pid == 2 {
+            return true;
+        }
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(close) = text.rfind(')') else {
+            return false;
+        };
+        let rest: Vec<&str> = text[close + 1..].split_whitespace().collect();
+        let ppid = rest.get(1).and_then(|v| v.parse::<i32>().ok());
+        let flags = rest.get(6).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        ppid == Some(2) || flags & PF_KTHREAD != 0
+    }
+
+    /// PID 1 (init), der eigene Prozess und Kernel-Threads werden nie beendet.
     fn check_pid(pid: i32) -> Result<(), ActionError> {
-        if pid <= 1 || pid == std::process::id() as i32 {
+        if pid <= 1 || pid == std::process::id() as i32 || is_kernel_thread(pid) {
             return Err(ActionError::Other("refused".into()));
         }
         Ok(())
@@ -162,7 +201,8 @@ pub mod procs {
     ///
     /// Fehler: [ActionError::PermissionDenied] bei fehlenden Rechten,
     /// [ActionError::NotFound], wenn der Prozess nicht mehr existiert, und
-    /// [ActionError::Other] mit "refused" für PID <= 1 oder den eigenen Prozess.
+    /// [ActionError::Other] mit "refused" für PID <= 1, den eigenen Prozess
+    /// und Kernel-Threads.
     pub fn terminate(pid: i32) -> Result<(), ActionError> {
         signal(pid, Signal::SIGTERM)
     }
@@ -172,29 +212,35 @@ pub mod procs {
         signal(pid, Signal::SIGKILL)
     }
 
-    /// Pfad des Helpers: TM_HELPER_PATH, sonst [DEFAULT_HELPER_PATH].
+    /// Pfad des Helpers.
+    ///
+    /// In Debug- und Test-Builds kann er über die Umgebungsvariable
+    /// TM_HELPER_PATH überschrieben werden. In Release-Builds wird immer
+    /// [DEFAULT_HELPER_PATH] verwendet, damit der tatsächlich ausgeführte
+    /// Helper dem in der polkit-Policy hinterlegten exec.path entspricht.
     pub fn helper_path() -> std::path::PathBuf {
-        std::env::var_os("TM_HELPER_PATH")
-            .filter(|v| !v.is_empty())
-            .map(Into::into)
-            .unwrap_or_else(|| DEFAULT_HELPER_PATH.into())
+        #[cfg(any(test, debug_assertions))]
+        if let Some(p) = std::env::var_os("TM_HELPER_PATH").filter(|v| !v.is_empty()) {
+            return p.into();
+        }
+        DEFAULT_HELPER_PATH.into()
     }
 
-    /// Beendet einen fremden Prozess per SIGKILL über pkexec und tm-helper.
-    /// polkit fragt dabei nach dem Administratorpasswort. Blockiert bis der
-    /// Dialog beendet ist, daher nicht im UI-Thread aufrufen. Erst nach
+    /// Beendet einen fremden Prozess mit dem gewählten Signal über pkexec und
+    /// tm-helper. polkit fragt dabei nach dem Administratorpasswort. Blockiert
+    /// bis der Dialog beendet ist, daher nicht im UI-Thread aufrufen. Erst nach
     /// Bestätigung durch den Benutzer aufrufen.
     ///
     /// Abbruch oder fehlgeschlagene Authentifizierung (pkexec Exit 126/127)
     /// ergibt [ActionError::PermissionDenied]. Die Exitcodes des Helpers:
     /// 3 ungültige PID, 4 verweigert, 5 Prozess nicht gefunden, 6 keine Berechtigung.
-    pub fn kill_privileged(pid: i32) -> Result<(), ActionError> {
+    pub fn signal_privileged(pid: i32, signal: KillSignal) -> Result<(), ActionError> {
         check_pid(pid)?;
         let status = Command::new("pkexec")
             .arg(helper_path())
             .arg("kill")
             .arg(pid.to_string())
-            .arg("KILL")
+            .arg(signal.arg())
             .status()
             .map_err(|e| {
                 ActionError::Other(format!("pkexec konnte nicht gestartet werden: {e}"))
@@ -207,6 +253,18 @@ pub mod procs {
             Some(code) => Err(ActionError::Other(format!("tm-helper Exitcode {code}"))),
             None => Err(ActionError::Other("pkexec durch Signal beendet".into())),
         }
+    }
+
+    /// Beendet einen fremden Prozess per SIGKILL über pkexec und tm-helper.
+    /// Siehe [signal_privileged].
+    pub fn kill_privileged(pid: i32) -> Result<(), ActionError> {
+        signal_privileged(pid, KillSignal::Kill)
+    }
+
+    /// Bittet einen fremden Prozess per SIGTERM über pkexec und tm-helper um
+    /// ein reguläres Beenden. Siehe [signal_privileged].
+    pub fn terminate_privileged(pid: i32) -> Result<(), ActionError> {
+        signal_privileged(pid, KillSignal::Term)
     }
 }
 

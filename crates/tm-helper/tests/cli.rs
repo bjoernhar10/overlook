@@ -27,3 +27,10 @@ fn terminates_child() {
     assert_eq!(code(&["kill", &child.id().to_string(), "TERM"]), Some(0));
     assert!(!child.wait().unwrap().success());
 }
+
+#[test]
+fn refuses_kthreadd() {
+    // PID 2 ist kthreadd und wird auch dann verweigert, wenn er nicht sichtbar ist.
+    assert_eq!(code(&["kill", "2", "TERM"]), Some(4));
+    assert_eq!(code(&["kill", "2", "KILL"]), Some(4));
+}

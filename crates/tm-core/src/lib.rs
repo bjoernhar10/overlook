@@ -7,6 +7,7 @@ pub mod error;
 pub mod mock;
 pub mod model;
 
+pub use api::procs::KillSignal;
 pub use api::*;
 pub use apps::AppMeta;
 pub use collect::procs::ProcOptions;
