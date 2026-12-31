@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.bjoernhar10.Overlook</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Overlook</name>
+  <summary>Monitor system performance and manage processes and services</summary>
+  <summary xml:lang="de">Systemleistung überwachen sowie Prozesse und Dienste verwalten</summary>
+  <description>
+    <p>
+      Overlook is a clean, native Linux task manager built with Rust, GTK4, and libadwaita.
+      It provides live views for CPU, memory, disks, network, GPU, and fans,
+      grouped application and process management with polkit-authenticated termination,
+      and systemd service, socket, and timer controls.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.bjoernhar10.Overlook.desktop</launchable>
+  <url type="homepage">https://github.com/bjoernhar10/overlook</url>
+  <url type="bugtracker">https://github.com/bjoernhar10/overlook/issues</url>
+  <url type="vcs-browser">https://github.com/bjoernhar10/overlook</url>
+  <developer id="io.github.bjoernhar10">
+    <name>Overlook contributors</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+  <provides>
+    <binary>overlook</binary>
+    <binary>overlook-cli</binary>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-31">
+      <description>
+        <p>Initial release with performance monitoring, grouped process management, and systemd unit controls.</p>
+      </description>
+    </release>
+  </releases>
+</component>

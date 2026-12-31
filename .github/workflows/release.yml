@@ -1,0 +1,374 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version without leading v (defaults to Cargo.toml workspace version)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            VERSION="${TAG#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+            TAG="v${VERSION}"
+          else
+            VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version *= *"\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+            TAG="v${VERSION}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${VERSION}, tag=${TAG}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test
+          path: packaging/smoke-test.sh
+          if-no-files-found: error
+
+  build-deb:
+    name: Build .deb (ubuntu:24.04)
+    needs: meta
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:24.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            curl \
+            dpkg-dev \
+            git \
+            libadwaita-1-dev \
+            libgtk-4-dev \
+            pkg-config
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build workspace (release)
+        run: cargo build --release --locked --workspace
+
+      - name: Build .deb package
+        run: bash packaging/debian/build-deb.sh "${{ needs.meta.outputs.version }}" dist
+
+      - name: List .deb contents
+        run: dpkg-deb -c dist/*.deb && dpkg-deb -I dist/*.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  test-deb:
+    name: Test .deb (${{ matrix.image }})
+    needs: [meta, build-deb]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu:24.04
+          - debian:trixie
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-deb
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke-test
+          path: scripts
+      - name: Install .deb and run smoke test
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist/*.deb
+          bash scripts/smoke-test.sh "${{ needs.meta.outputs.version }}"
+
+  build-rpm:
+    name: Build .rpm (fedora:41)
+    needs: meta
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:41
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf install -y \
+            ca-certificates \
+            curl \
+            gcc \
+            git \
+            gtk4-devel \
+            gzip \
+            libadwaita-devel \
+            pkgconf-pkg-config \
+            rpm-build \
+            tar
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build .rpm package
+        run: |
+          VERSION="${{ needs.meta.outputs.version }}"
+          TOPDIR="$PWD/rpmbuild"
+          mkdir -p "$TOPDIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          tar --exclude='./.git' --exclude='./target' --exclude='./rpmbuild' \
+            --transform "s,^\.,overlook-${VERSION}," \
+            -czf "$TOPDIR/SOURCES/overlook-${VERSION}.tar.gz" .
+          rpmbuild -bb \
+            --define "_topdir $TOPDIR" \
+            --define "_overlook_version ${VERSION}" \
+            packaging/fedora/overlook.spec
+          mkdir -p dist
+          cp "$TOPDIR"/RPMS/*/overlook-*.rpm dist/
+
+      - name: List .rpm contents
+        run: rpm -qlp dist/*.rpm && rpm -qpR dist/*.rpm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  test-rpm:
+    name: Test .rpm (${{ matrix.image }})
+    needs: [meta, build-rpm]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - fedora:41
+          - fedora:latest
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-rpm
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke-test
+          path: scripts
+      - name: Install .rpm and run smoke test
+        run: |
+          dnf install -y ./dist/*.rpm
+          bash scripts/smoke-test.sh "${{ needs.meta.outputs.version }}"
+
+  build-arch:
+    name: Build .pkg.tar.zst (archlinux:latest)
+    needs: meta
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita polkit rust
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build Arch package as non-root user
+        run: |
+          VERSION="${{ needs.meta.outputs.version }}"
+          git config --global --add safe.directory '*'
+          echo "OPTIONS+=(!debug !lto)" >> /etc/makepkg.conf
+          useradd -m builder
+          SRC_COPY="/tmp/overlook-src"
+          BUILD_DIR="/tmp/overlook-pkg"
+          rm -rf "$SRC_COPY" "$BUILD_DIR"
+          cp -a "$PWD" "$SRC_COPY"
+          mkdir -p "$BUILD_DIR"
+          sed -E \
+            -e "s|^pkgver=.*|pkgver=${VERSION}|" \
+            -e "s|^source=.*|source=(\"overlook::git+file://${SRC_COPY}#commit=${GITHUB_SHA}\")|" \
+            packaging/arch/PKGBUILD > "$BUILD_DIR/PKGBUILD"
+          chown -R builder:builder "$SRC_COPY" "$BUILD_DIR"
+          su - builder -c "git config --global --add safe.directory '*' && cd '$BUILD_DIR' && PKGEXT='.pkg.tar.zst' makepkg --noconfirm --skippgpcheck"
+          mkdir -p dist
+          cp "$BUILD_DIR"/overlook-"${VERSION}"-*.pkg.tar.zst dist/
+          rm -f dist/overlook-debug-*.pkg.tar.zst
+
+      - name: List Arch package contents
+        run: pacman -Qlp dist/*.pkg.tar.zst && pacman -Qip dist/*.pkg.tar.zst
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-arch
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: error
+
+  test-arch:
+    name: Test .pkg.tar.zst (archlinux:latest)
+    needs: [meta, build-arch]
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-arch
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke-test
+          path: scripts
+      - name: Install Arch package and run smoke test
+        run: |
+          pacman -Syu --noconfirm
+          pacman -U --noconfirm ./dist/*.pkg.tar.zst
+          bash scripts/smoke-test.sh "${{ needs.meta.outputs.version }}"
+
+  checksums:
+    name: Generate SHA256SUMS
+    needs: [meta, test-deb, test-rpm, test-arch]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-deb
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-rpm
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-arch
+          path: release-assets
+      - name: Compute SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum *.deb *.rpm *.pkg.tar.zst > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, checksums]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-deb
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-rpm
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-arch
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets
+
+      - name: Prepare release notes
+        run: |
+          cd release-assets
+          cat SHA256SUMS
+          DEB_FILE="$(ls *.deb)"
+          RPM_FILE="$(ls *.rpm)"
+          ARCH_FILE="$(ls *.pkg.tar.zst)"
+          TAG="${{ needs.meta.outputs.tag }}"
+          {
+            echo "## Overlook ${TAG}"
+            echo ""
+            echo "Nativer Linux-Task-Manager in Rust, GTK4 und libadwaita."
+            echo ""
+            echo "### Funktionen"
+            echo "- **Leistung:** Live-Überwachung für CPU, RAM/Swap, Laufwerke, Netzwerk, GPU und Lüfter."
+            echo "- **Apps & Prozesse:** Gruppierte Anwendungen und Prozesse mit Beenden (SIGTERM) und Beenden erzwingen (SIGKILL), inkl. polkit-Authentifizierung für fremde/Root-Prozesse."
+            echo "- **Systemd-Dienste:** Anzeige und Steuerung von \`.service\`, \`.socket\` und \`.timer\`-Units (Start, Stop, Neustart, Aktivieren/Deaktivieren)."
+            echo "- **CLI:** \`overlook-cli\` für JSON-Snapshots sowie Prozess- und Dienstabfragen."
+            echo ""
+            echo "### Bekannte Einschränkungen"
+            echo "- Intel \`xe\`-Treiber (z. B. Arc B580): Gesamter VRAM sowie Video-Encode/-Decode-Auslastung werden vom Treiber derzeit nicht gemeldet (n/v)."
+            echo ""
+            echo "### Voraussetzungen"
+            echo "- GTK >= 4.12, libadwaita >= 1.5, polkit"
+            echo "- **Debian / Ubuntu:** Ubuntu 24.04+ oder Debian Trixie (testing/13+); Debian Bookworm ist zu alt."
+            echo "- **Fedora:** Fedora 41+"
+            echo "- **Arch Linux:** Aktuelles Arch Linux"
+            echo ""
+            echo "### Installation"
+            echo ""
+            echo "**Debian / Ubuntu:**"
+            echo '```bash'
+            echo "sudo apt install ./${DEB_FILE}"
+            echo '```'
+            echo ""
+            echo "**Fedora:**"
+            echo '```bash'
+            echo "sudo dnf install ./${RPM_FILE}"
+            echo '```'
+            echo ""
+            echo "**Arch Linux:**"
+            echo '```bash'
+            echo "sudo pacman -U ./${ARCH_FILE}"
+            echo '```'
+            echo ""
+            echo "SHA256-Prüfsummen aller Pakete stehen in \`SHA256SUMS\`."
+          } > ../release-notes.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "Overlook ${TAG}" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Overlook ${TAG}" \
+              --notes-file release-notes.md
+          fi
