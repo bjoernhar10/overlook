@@ -1,47 +1,61 @@
 # Overlook
 
-Übersichtlicher Task-Manager für Linux (Arch Linux, KDE Plasma) mit Leistungsanzeige für CPU, RAM, Laufwerke, Netzwerk, GPUs und Lüfter sowie Verwaltung von Prozessen und systemd-Diensten. Die Oberfläche wird mit GTK4 umgesetzt.
+A clean task manager for Linux (Arch Linux, KDE Plasma) with performance views for CPU, RAM, disks, network, GPUs and fans, plus management of processes and systemd services. The user interface is built with GTK4.
 
-## Aufteilung
+## Layout
 
-| Crate | Aufgabe | Verantwortlich |
+| Crate | Purpose | Owner |
 | --- | --- | --- |
-| `crates/tm-core` | Modelle, Datenerfassung, Prozess- und Dienstaktionen (Backend) | Paul |
-| `crates/tm-cli` | Kommandozeilenausgabe der Messwerte als JSON (Backend) | Paul |
-| `crates/tm-helper` | Privilegierte Aktionen über pkexec/polkit (Backend) | Paul |
-| `crates/tm-ui` | GTK4-Oberfläche | Lukas |
+| `crates/tm-core` | Models, data collection, process and service actions (backend) | Paul |
+| `crates/tm-cli` | Command-line output of measurements as JSON (backend) | Paul |
+| `crates/tm-helper` | Privileged actions via pkexec/polkit (backend) | Paul |
+| `crates/tm-ui` | GTK4 user interface | Lukas |
 
-Die öffentliche Schnittstelle zwischen Backend und UI steht in `crates/tm-core/src/api.rs`. Den Verlauf für Graphen hält die UI selbst. Fehlende Hardwarewerte sind `None` und werden als „n/v“ angezeigt.
+The public interface between backend and UI is in `crates/tm-core/src/api.rs`. The UI keeps the history for graphs itself. Values that the hardware or driver does not provide are `None`.
 
-Das Backend liefert echte Messwerte, Prozess- und systemd-Daten und führt Aktionen aus. Mit `--mock` gibt `tm-cli` Beispieldaten aus.
+The backend provides real measurements, process and systemd data, and performs actions. With `--mock`, `overlook-cli` prints sample data.
 
-## Arbeitsablauf
+## Measurements
 
-- Backend: Branch `feat/core`
-- UI: Branch `feat/ui`
-- Jeder arbeitet nur in seinen eigenen Crates. Übernahme nach `main` ausschließlich per Pull Request nach gegenseitigem Review.
+- Rates (CPU utilisation, bytes per second, disk busy time) refer to the previous sample. On the first sample they are `None`, not 0.
+- Process CPU % is the share of the whole CPU: 100 % means all logical threads of the CPU are busy (Windows Task Manager style). A single fully busy thread on a 16-thread CPU shows 6.25 %. `top` and `htop` instead use 100 % per thread by default.
+- Process memory is the proportional set size (PSS) from `/proc/<pid>/smaps_rollup` when readable, otherwise the resident set size (RSS). PSS splits shared pages between the processes that share them, so summing it over an app group does not count shared pages twice.
+- Process disk I/O and per-process GPU data of other users' processes cannot be read by a normal user. They are `None` unless privileged reads are enabled (see below).
+- Network rates are bytes per second.
+- GPU utilisation: for Intel `xe` and `i915` the device-wide value comes from idle residency (`gtidle/idle_residency_ms`, `rc6_residency_ms`); per engine class values come from DRM fdinfo (`drm-cycles-*` for `xe`, `drm-engine-*` for others). The device total is the maximum across engine classes. AMD uses `gpu_busy_percent`.
+- GPU VRAM of `xe` devices is read with the `DRM_XE_DEVICE_QUERY_MEM_REGIONS` ioctl on the DRM device node.
 
-## Build und Installation
+### Privileged reads (opt-in)
 
-Unter Arch Linux werden für den Build benötigt:
+`tm_core::procs::enable_privileged_reads()` starts `pkexec /usr/lib/overlook/tm-helper read-procs`. polkit asks once for the administrator password (action `io.github.bjoernhar10.overlook.read-procs`). The helper is read-only, accepts no paths or other arguments, and reports `/proc/<pid>/io` and the DRM fdinfo of all processes. It exits when the backend closes its stdin. `disable_privileged_reads()` stops it. Without this, unreadable values stay `None`.
+
+## Workflow
+
+- Backend: branch `feat/core`
+- UI: branch `feat/ui`
+- Everyone works only in their own crates. Changes go to `main` only through a pull request after mutual review.
+
+## Build and installation
+
+On Arch Linux the build needs:
 
 ```sh
 sudo pacman -S --needed base-devel rust cargo gtk4 libadwaita polkit systemd-libs
 ```
 
-Release-Build im Wurzelverzeichnis des Repositories:
+Release build in the repository root:
 
 ```sh
 cargo build --release --locked --workspace
 ```
 
-Das Backend lässt sich auch ohne Oberfläche bauen:
+The backend can also be built without the user interface:
 
 ```sh
 cargo build --release --locked -p tm-core -p tm-cli -p tm-helper
 ```
 
-Manuelle Installation des Backends:
+Manual installation of the backend:
 
 ```sh
 sudo install -Dm755 target/release/tm-cli /usr/bin/overlook-cli
@@ -52,29 +66,24 @@ sudo install -Dm644 packaging/linux/io.github.bjoernhar10.Overlook.desktop \
   /usr/share/applications/io.github.bjoernhar10.Overlook.desktop
 ```
 
-Der Helper muss unter `/usr/lib/overlook/tm-helper` liegen und root gehören.
-Er wird über `pkexec` gestartet; die polkit-Policy bezieht sich über
-`org.freedesktop.policykit.exec.path` genau auf diesen Pfad. Der Helper selbst
-braucht kein setuid-Bit. Nur Debug- und Test-Builds berücksichtigen die
-Umgebungsvariable `TM_HELPER_PATH`; Release-Builds verwenden immer den festen Pfad.
+The helper must be installed at `/usr/lib/overlook/tm-helper` and owned by root.
+It is started through `pkexec`; the polkit policy refers to exactly this path
+through `org.freedesktop.policykit.exec.path`. The helper itself does not need a
+setuid bit. Only debug and test builds honour the environment variable
+`TM_HELPER_PATH`; release builds always use the fixed path.
 
-Mit eingebundener Oberfläche wird zusätzlich `target/release/tm-ui` als
-`/usr/bin/overlook` installiert.
+With the user interface included, `target/release/tm-ui` is additionally installed as `/usr/bin/overlook`.
 
-Arch-Paket bauen und installieren:
+Build and install the Arch package:
 
 ```sh
 cd packaging/arch
 makepkg -si
 ```
 
-Das PKGBUILD lädt das Repository am Tag `v$pkgver` und benötigt die Oberfläche
-`crates/tm-ui`.
+The PKGBUILD downloads the repository at tag `v$pkgver` and needs the user interface `crates/tm-ui`.
 
-TODO: Das Icon `io.github.bjoernhar10.Overlook` wird vom UI-/Design-Team
-erstellt und muss anschließend noch in die Installation aufgenommen werden.
-
-## Entwicklung
+## Development
 
 ```sh
 cargo run -p tm-cli -- --mock
@@ -86,15 +95,14 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Die Fixture `crates/tm-core/fixtures/snapshot.json` lässt sich so neu erzeugen:
+The fixture `crates/tm-core/fixtures/snapshot.json` can be regenerated with:
 
 ```sh
 cargo run -q -p tm-cli -- --mock > crates/tm-core/fixtures/snapshot.json
 ```
 
-Die Fixture `crates/tm-core/fixtures/units.json` enthält die Beispiel-Units
-aus System- und Benutzerbereich aus `mock_units` hintereinander als JSON-Liste.
+The fixture `crates/tm-core/fixtures/units.json` contains the sample units from the system and user scopes from `mock_units`, one after the other as a JSON list.
 
-## Lizenz
+## License
 
-GPL-3.0-or-later, siehe `LICENSE`.
+GPL-3.0-or-later, see `LICENSE`.
