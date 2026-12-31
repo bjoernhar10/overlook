@@ -42,6 +42,7 @@ pub enum Scale {
 
 #[derive(Clone)]
 pub struct Series {
+    #[allow(dead_code)]
     pub label: String,
     pub color: Rgb,
     pub values: Vec<Option<f64>>,
@@ -79,6 +80,7 @@ pub fn graph_area(spec: SharedSpec, height: i32) -> gtk::DrawingArea {
 }
 
 /// Kleiner Verlauf ohne Achsen für die Seitenleiste.
+#[allow(clippy::type_complexity)]
 pub fn sparkline(values: Rc<RefCell<(Vec<Option<f64>>, Rgb, Scale)>>) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
     area.set_content_width(84);
@@ -142,7 +144,15 @@ fn x_of(index_from_end: usize, left: f64, width: f64) -> f64 {
     left + width - (index_from_end as f64) * width / steps
 }
 
-fn trace(cr: &Context, values: &[Option<f64>], left: f64, top: f64, w: f64, h: f64, max: f64) -> Vec<(usize, usize)> {
+fn trace(
+    cr: &Context,
+    values: &[Option<f64>],
+    left: f64,
+    top: f64,
+    w: f64,
+    h: f64,
+    max: f64,
+) -> Vec<(usize, usize)> {
     // Liefert zusammenhängende Abschnitte (Start, Ende exklusiv) vorhandener Werte.
     let n = values.len();
     let mut segments = Vec::new();
@@ -164,14 +174,39 @@ fn trace(cr: &Context, values: &[Option<f64>], left: f64, top: f64, w: f64, h: f
     segments
 }
 
-fn point(values_len: usize, i: usize, v: f64, left: f64, top: f64, w: f64, h: f64, max: f64) -> (f64, f64) {
+#[allow(clippy::too_many_arguments)]
+fn point(
+    values_len: usize,
+    i: usize,
+    v: f64,
+    left: f64,
+    top: f64,
+    w: f64,
+    h: f64,
+    max: f64,
+) -> (f64, f64) {
     let from_end = values_len - 1 - i;
     let x = x_of(from_end, left, w);
-    let frac = if max > 0.0 { (v / max).clamp(0.0, 1.0) } else { 0.0 };
+    let frac = if max > 0.0 {
+        (v / max).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     (x, top + h - frac * h)
 }
 
-fn draw_series(cr: &Context, s: &Series, left: f64, top: f64, w: f64, h: f64, max: f64, fill_alpha: f64, line: f64) {
+#[allow(clippy::too_many_arguments)]
+fn draw_series(
+    cr: &Context,
+    s: &Series,
+    left: f64,
+    top: f64,
+    w: f64,
+    h: f64,
+    max: f64,
+    fill_alpha: f64,
+    line: f64,
+) {
     let n = s.values.len();
     if n == 0 {
         return;
@@ -252,7 +287,17 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
     let _ = cr.stroke();
 
     for s in &spec.series {
-        draw_series(cr, s, left, top, pw, ph, max, if s.fill { 0.14 } else { 0.0 }, 1.25);
+        draw_series(
+            cr,
+            s,
+            left,
+            top,
+            pw,
+            ph,
+            max,
+            if s.fill { 0.14 } else { 0.0 },
+            1.25,
+        );
     }
     cr.reset_clip();
 

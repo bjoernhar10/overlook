@@ -63,10 +63,7 @@ impl GraphView {
         for (label, color) in &g.legend {
             let item = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let dot = gtk::Label::new(None);
-            dot.set_markup(&format!(
-                "<span foreground=\"{}\">●</span>",
-                hex(*color)
-            ));
+            dot.set_markup(&format!("<span foreground=\"{}\">●</span>", hex(*color)));
             dot.add_css_class("legend-dot");
             let text = gtk::Label::new(Some(label));
             text.add_css_class("legend-label");
@@ -108,6 +105,7 @@ pub struct PerformanceView {
     cards: RefCell<HashMap<String, Card>>,
     order: RefCell<Vec<String>>,
     selected: RefCell<String>,
+    #[allow(clippy::type_complexity)]
     on_select: RefCell<Option<Box<dyn Fn(String)>>>,
     detail_title: gtk::Label,
     detail_subtitle: gtk::Label,
@@ -215,6 +213,7 @@ impl PerformanceView {
         })
     }
 
+    #[allow(dead_code)]
     pub fn set_on_select(&self, f: impl Fn(String) + 'static) {
         *self.on_select.borrow_mut() = Some(Box::new(f));
     }
@@ -243,7 +242,8 @@ impl PerformanceView {
         let needle = self.search.borrow().clone();
         for card in self.cards.borrow().values() {
             let hay = format!("{} {}", card.title.text(), card.subtitle.text()).to_lowercase();
-            card.button.set_visible(needle.is_empty() || hay.contains(&needle));
+            card.button
+                .set_visible(needle.is_empty() || hay.contains(&needle));
         }
     }
 

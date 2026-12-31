@@ -63,11 +63,17 @@ pub fn freq(mhz: Option<u32>) -> String {
 }
 
 pub fn temp(c: Option<f32>) -> String {
-    c.map_or_else(|| NA.to_owned(), |c| format!("{} °C", decimal(f64::from(c), 1)))
+    c.map_or_else(
+        || NA.to_owned(),
+        |c| format!("{} °C", decimal(f64::from(c), 1)),
+    )
 }
 
 pub fn power(w: Option<f32>) -> String {
-    w.map_or_else(|| NA.to_owned(), |w| format!("{} W", decimal(f64::from(w), 1)))
+    w.map_or_else(
+        || NA.to_owned(),
+        |w| format!("{} W", decimal(f64::from(w), 1)),
+    )
 }
 
 pub fn rpm(r: Option<u32>) -> String {

@@ -4,8 +4,8 @@
 //! auf den polkit-Dialog warten und damit blockieren.
 
 use gtk::gio;
-use tm_core::{procs, services, ActionError, ServiceScope};
 pub use tm_core::KillSignal;
+use tm_core::{procs, services, ActionError, ServiceScope};
 
 /// Einzige Stelle, die privilegierte Prozessaktionen aufruft.
 /// SIGTERM für "Beenden", SIGKILL für "Beenden erzwingen".
@@ -83,19 +83,25 @@ fn dbus_missing(r: &Result<Vec<tm_core::ServiceInfo>, ActionError>) -> bool {
 
 /// Lädt System- und Benutzerdienste im Hintergrund.
 /// Mit TM_MOCK=1 oder wenn D-Bus nicht erreichbar ist, kommen Beispieldaten.
+const KINDS: &[tm_core::UnitKind] = &[
+    tm_core::UnitKind::Service,
+    tm_core::UnitKind::Socket,
+    tm_core::UnitKind::Timer,
+];
+
 pub async fn service_lists() -> ServiceLists {
     let loaded = blocking(|| {
         let mock = mock_forced();
         if mock {
             ServiceLists {
-                system: services::list_mock(ServiceScope::System),
-                user: services::list_mock(ServiceScope::User),
+                system: services::list_units_mock(ServiceScope::System, KINDS),
+                user: services::list_units_mock(ServiceScope::User, KINDS),
                 mock: true,
             }
         } else {
             ServiceLists {
-                system: services::list(ServiceScope::System),
-                user: services::list(ServiceScope::User),
+                system: services::list_units(ServiceScope::System, KINDS),
+                user: services::list_units(ServiceScope::User, KINDS),
                 mock: false,
             }
         }
@@ -113,8 +119,8 @@ pub async fn service_lists() -> ServiceLists {
     };
     if !lists.mock && (dbus_missing(&lists.system) || dbus_missing(&lists.user)) {
         if let Ok(fallback) = blocking(|| ServiceLists {
-            system: services::list_mock(ServiceScope::System),
-            user: services::list_mock(ServiceScope::User),
+            system: services::list_units_mock(ServiceScope::System, KINDS),
+            user: services::list_units_mock(ServiceScope::User, KINDS),
             mock: true,
         })
         .await

@@ -1,15 +1,15 @@
 //! Dienste: System- und Benutzerdienste mit Filtern, Suche und Aktionen.
 
 use std::cell::{Cell, RefCell};
-use std::time::Duration;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
+use crate::actions;
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
-use crate::actions;
 use tm_core::{ServiceFilter, ServiceInfo, ServiceScope};
 
 use crate::apps::describe;
@@ -83,6 +83,7 @@ fn fill(row: &Row, s: &ServiceInfo, system: bool) {
         sub: s.sub_state.clone(),
         unit_file: s.unit_file_state.clone(),
         system,
+        kind: s.kind,
     });
 }
 
@@ -95,6 +96,7 @@ fn info_of(d: &ServiceData) -> ServiceInfo {
         unit_file_state: d.unit_file.clone(),
         pid: None,
         mem_bytes: None,
+        kind: d.kind,
     }
 }
 
@@ -116,6 +118,7 @@ pub struct ServicesView {
     sort: RefCell<Option<(usize, bool)>>,
     query: Rc<RefCell<String>>,
     active_filters: Rc<RefCell<Vec<ServiceFilter>>>,
+    kind_model: gtk::FilterListModel,
     filter: gtk::CustomFilter,
     tree: gtk::TreeListModel,
     start_btn: gtk::Button,
@@ -167,7 +170,23 @@ impl ServicesView {
             filters.iter().any(|f| info.matches(*f))
         });
         let filtered = gtk::FilterListModel::new(Some(tree.clone()), Some(filter.clone()));
-        let selection = gtk::SingleSelection::new(Some(filtered));
+        let kind_filter: Rc<Cell<Option<tm_core::UnitKind>>> = Rc::new(Cell::new(None));
+        let kind_model = gtk::FilterListModel::new(
+            Some(filtered),
+            Some(gtk::CustomFilter::new({
+                let kf = kind_filter.clone();
+                move |obj| {
+                    let Some(want) = kf.get() else {
+                        return true;
+                    };
+                    match row_of(obj) {
+                        Some(row) if row.kind() != RowKind::Section => row.service().kind == want,
+                        _ => true,
+                    }
+                }
+            })),
+        );
+        let selection = gtk::SingleSelection::new(Some(kind_model.clone()));
         selection.set_autoselect(false);
         selection.set_can_unselect(true);
 
@@ -205,7 +224,12 @@ impl ServicesView {
                 }
                 if is_name {
                     let expander = gtk::TreeExpander::new();
-                    expander.set_child(Some(&label));
+                    let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    let kind = gtk::Label::new(None);
+                    kind.add_css_class("unit-kind");
+                    b.append(&label);
+                    b.append(&kind);
+                    expander.set_child(Some(&b));
                     item.set_child(Some(&expander));
                 } else if is_status {
                     let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -236,9 +260,22 @@ impl ServicesView {
                         return;
                     };
                     exp.set_list_row(Some(&tlr));
-                    let Some(l) = exp.child().and_downcast::<gtk::Label>() else {
+                    let Some(b) = exp.child().and_downcast::<gtk::Box>() else {
                         return;
                     };
+                    let Some(l) = b.first_child().and_downcast::<gtk::Label>() else {
+                        return;
+                    };
+                    if let Some(k) = b.last_child().and_downcast::<gtk::Label>() {
+                        let text = match row.service().kind {
+                            tm_core::UnitKind::Socket => "Socket",
+                            tm_core::UnitKind::Timer => "Timer",
+                            tm_core::UnitKind::Other => "Unit",
+                            tm_core::UnitKind::Service => "",
+                        };
+                        k.set_label(text);
+                        k.set_visible(!text.is_empty() && row.kind() != RowKind::Section);
+                    }
                     label = l;
                 } else if is_status {
                     let Some(b) = item.child().and_downcast::<gtk::Box>() else {
@@ -314,6 +351,11 @@ impl ServicesView {
 
         let chips = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         chips.add_css_class("chips");
+        let kind_drop = gtk::DropDown::from_strings(&["Alle Typen", "Dienste", "Sockets", "Timer"]);
+        kind_drop.add_css_class("kind-drop");
+        kind_drop.set_tooltip_text(Some("Nach Unit-Typ filtern"));
+        chips.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        chips.append(&kind_drop);
         let mut chip_buttons = Vec::new();
         for (_, label) in FILTERS {
             let b = gtk::ToggleButton::with_label(label);
@@ -344,7 +386,9 @@ impl ServicesView {
         let hint = gtk::Label::new(Some("Beispieldaten"));
         hint.add_css_class("hint");
         hint.set_visible(false);
-        hint.set_tooltip_text(Some("systemd ist nicht erreichbar oder TM_MOCK=1 ist gesetzt"));
+        hint.set_tooltip_text(Some(
+            "systemd ist nicht erreichbar oder TM_MOCK=1 ist gesetzt",
+        ));
         bar.append(&chips);
         bar.append(&hint);
         bar.append(&summary);
@@ -368,6 +412,7 @@ impl ServicesView {
             sort: RefCell::new(None),
             query,
             active_filters,
+            kind_model: kind_model.clone(),
             filter,
             tree,
             start_btn: start_btn.clone(),
@@ -383,6 +428,23 @@ impl ServicesView {
             user: RefCell::new(Vec::new()),
         });
 
+        {
+            let t = Rc::downgrade(&this);
+            kind_drop.connect_selected_notify(move |d| {
+                kind_filter.set(match d.selected() {
+                    1 => Some(tm_core::UnitKind::Service),
+                    2 => Some(tm_core::UnitKind::Socket),
+                    3 => Some(tm_core::UnitKind::Timer),
+                    _ => None,
+                });
+                if let Some(t) = t.upgrade() {
+                    if let Some(f) = t.kind_model.filter() {
+                        f.changed(gtk::FilterChange::Different);
+                    }
+                    t.update_summary();
+                }
+            });
+        }
         for (i, b) in chip_buttons.iter().enumerate() {
             let t = Rc::downgrade(&this);
             b.connect_toggled(move |b| {
@@ -483,6 +545,7 @@ impl ServicesView {
         self.rebuild();
     }
 
+    #[allow(dead_code)]
     pub fn focus_search(&self) {
         self.search.grab_focus();
     }
@@ -510,8 +573,11 @@ impl ServicesView {
         match &sel {
             Some(r) => {
                 let disabled = r.service().unit_file == "disabled";
-                self.enable_btn
-                    .set_label(if disabled { "Aktivieren" } else { "Deaktivieren" });
+                self.enable_btn.set_label(if disabled {
+                    "Aktivieren"
+                } else {
+                    "Deaktivieren"
+                });
                 self.enable_btn.set_sensitive(true);
             }
             None => self.enable_btn.set_sensitive(false),
@@ -608,14 +674,21 @@ impl ServicesView {
             let mut items: Vec<&ServiceInfo> = list.iter().collect();
             items.sort_by(|a, b| {
                 let o = match sort {
-                    Some((1, _)) => a.description.to_lowercase().cmp(&b.description.to_lowercase()),
+                    Some((1, _)) => a
+                        .description
+                        .to_lowercase()
+                        .cmp(&b.description.to_lowercase()),
                     Some((2, _)) => status_text(a).0.cmp(status_text(b).0),
                     Some((3, _)) => a.unit_file_state.cmp(&b.unit_file_state),
                     Some((4, _)) => a.pid.cmp(&b.pid),
                     Some((5, _)) => a.mem_bytes.cmp(&b.mem_bytes),
                     _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                 };
-                let o = if matches!(sort, Some((_, true))) { o.reverse() } else { o };
+                let o = if matches!(sort, Some((_, true))) {
+                    o.reverse()
+                } else {
+                    o
+                };
                 o.then_with(|| a.name.cmp(&b.name))
             });
             let mut desired = Vec::new();
@@ -666,8 +739,7 @@ impl ServicesView {
         let total = self.system.borrow().len() + self.user.borrow().len();
         let shown = self.selection.n_items().saturating_sub(2);
         if shown as usize == total {
-            self.summary
-                .set_label(&format!("{total} Dienste"));
+            self.summary.set_label(&format!("{total} Dienste"));
         } else {
             self.summary
                 .set_label(&format!("{shown} von {total} Diensten"));

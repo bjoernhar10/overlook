@@ -12,6 +12,7 @@ pub struct Ring {
     cap: usize,
 }
 
+#[allow(dead_code)]
 impl Ring {
     pub fn new(cap: usize) -> Self {
         Self {
@@ -55,7 +56,9 @@ impl Ring {
             .iter()
             .flatten()
             .copied()
-            .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))))
+            .fold(None, |acc: Option<f64>, v| {
+                Some(acc.map_or(v, |a| a.max(v)))
+            })
     }
 }
 

@@ -1,4 +1,3 @@
-
 //! tm-ui: GTK4-Oberfläche des Linux Task Managers.
 //!
 //! Aufruf: tm-ui [--screenshot-dir VERZEICHNIS] [--screenshot-after SEKUNDEN]
@@ -20,11 +19,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use adw::prelude::*;
 use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
-use gtk::prelude::*;
-use adw::prelude::*;
 use relm4::prelude::*;
 use tm_core::{Sampler, Snapshot};
 
@@ -33,7 +31,7 @@ use history::HistoryStore;
 use performance::PerformanceView;
 use services::ServicesView;
 
-const APP_ID: &str = "io.github.bjoernhar10.Overlook";
+const APP_ID: &str = "io.github.bjoernhar10.TaskManager";
 const STYLE: &str = include_str!("style.css");
 
 #[derive(Clone, Debug)]
@@ -297,7 +295,7 @@ impl SimpleComponent for App {
             window: window.clone(),
             shot_started: Cell::new(false),
         };
-        
+
         app.place_search();
 
         ComponentParts {
@@ -370,7 +368,11 @@ impl App {
         let tabs = self.tabs.clone();
         let steps: Vec<(Tab, &'static str, Option<&'static str>)> = vec![
             (Tab::Performance, "01-leistung-cpu", Some("cpu")),
-            (Tab::Performance, "02-leistung-gpu", Some("gpu:0000:03:00.0")),
+            (
+                Tab::Performance,
+                "02-leistung-gpu",
+                Some("gpu:0000:03:00.0"),
+            ),
             (Tab::Apps, "03-apps", None),
             (Tab::Services, "04-dienste", None),
         ];

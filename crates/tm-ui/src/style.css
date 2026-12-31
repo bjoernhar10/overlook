@@ -447,3 +447,28 @@ columnview cell {
   padding-left: 6px;
   padding-right: 6px;
 }
+
+.unit-kind {
+  font-size: 11px;
+  color: @tm_overlay;
+}
+
+.hint {
+  font-size: 12px;
+  color: @tm_overlay;
+  padding: 0 4px;
+}
+
+dropdown.kind-drop > button {
+  background-color: transparent;
+  color: @tm_subtext;
+  border: 1px solid alpha(@tm_text, 0.10);
+  border-radius: 8px;
+  box-shadow: none;
+  min-height: 28px;
+  padding: 2px 8px;
+}
+
+dropdown.kind-drop > button:hover {
+  background-color: alpha(@tm_text, 0.05);
+}

@@ -39,6 +39,7 @@ pub struct ServiceData {
     pub sub: String,
     pub unit_file: String,
     pub system: bool,
+    pub kind: tm_core::UnitKind,
 }
 
 mod imp {
@@ -136,7 +137,7 @@ impl Row {
 
     pub fn ensure_children(&self) -> gio::ListStore {
         let mut c = self.imp().children.borrow_mut();
-        c.get_or_insert_with(|| gio::ListStore::new::<Row>()).clone()
+        c.get_or_insert_with(gio::ListStore::new::<Row>).clone()
     }
 
     /// Sucht rekursiv nach Text in den ersten beiden Spalten.

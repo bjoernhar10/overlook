@@ -20,6 +20,7 @@ pub enum DeviceKind {
 #[derive(Clone, Debug)]
 pub struct Device {
     pub id: String,
+    #[allow(dead_code)]
     pub kind: DeviceKind,
     pub title: String,
     pub subtitle: String,
@@ -224,7 +225,9 @@ pub fn devices(s: &Snapshot, h: &HistoryStore) -> Vec<Device> {
                 .zip(h.values(&n.id, "tx"))
                 .map(|(a, b)| Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)))
                 .collect(),
-            spark_scale: Scale::Auto { floor: 64.0 * 1024.0 },
+            spark_scale: Scale::Auto {
+                floor: 64.0 * 1024.0,
+            },
             color,
         });
     }
@@ -396,10 +399,7 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str) -> Option<Detail> {
             subtitle: net_kind(n.kind).into(),
             main: Graph {
                 title: "Durchsatz".into(),
-                legend: vec![
-                    ("Empfangen".into(), color),
-                    ("Senden".into(), graph::PINK),
-                ],
+                legend: vec![("Empfangen".into(), color), ("Senden".into(), graph::PINK)],
                 series: vec![
                     series("Empfangen", color, h.values(id, "rx"), true),
                     series("Senden", graph::PINK, h.values(id, "tx"), false),
@@ -438,7 +438,12 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str) -> Option<Detail> {
             Graph {
                 title: "VRAM (belegt)".into(),
                 legend: vec![],
-                series: vec![series("VRAM", graph::MAUVE, h.values(id, "vram_used"), true)],
+                series: vec![series(
+                    "VRAM",
+                    graph::MAUVE,
+                    h.values(id, "vram_used"),
+                    true,
+                )],
                 scale: Scale::Auto {
                     floor: 1024.0 * 1024.0 * 1024.0,
                 },
@@ -496,7 +501,12 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str) -> Option<Detail> {
             main: Graph {
                 title: "Drehzahl".into(),
                 legend: vec![],
-                series: vec![series("Drehzahl", graph::LAVENDER, h.values(id, "rpm"), true)],
+                series: vec![series(
+                    "Drehzahl",
+                    graph::LAVENDER,
+                    h.values(id, "rpm"),
+                    true,
+                )],
                 scale: Scale::Auto { floor: 2000.0 },
                 y_label: rpm_label,
             },

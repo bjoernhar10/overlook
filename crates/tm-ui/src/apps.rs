@@ -124,7 +124,11 @@ fn build_tree(processes: &[ProcInfo]) -> Vec<Node> {
             kind: RowKind::Group,
             data: ProcData {
                 name,
-                pid: if count == 1 { Some(members[0].pid) } else { None },
+                pid: if count == 1 {
+                    Some(members[0].pid)
+                } else {
+                    None
+                },
                 pids: members.iter().map(|p| p.pid).collect(),
                 cpu,
                 mem,
@@ -206,8 +210,16 @@ fn cell_strings(kind: RowKind, d: &ProcData) -> [String; 8] {
         d.pid.map(|p| p.to_string()).unwrap_or_else(|| "–".into()),
         format::percent(d.cpu as f32),
         format::bytes(d.mem),
-        if d.swap == 0 { "–".into() } else { format::bytes(d.swap) },
-        if d.disk == 0 { "–".into() } else { format::rate(d.disk) },
+        if d.swap == 0 {
+            "–".into()
+        } else {
+            format::bytes(d.swap)
+        },
+        if d.disk == 0 {
+            "–".into()
+        } else {
+            format::rate(d.disk)
+        },
         d.gpu
             .map(|g| format::percent(g as f32))
             .unwrap_or_else(|| format::NA.into()),
@@ -312,11 +324,25 @@ enum KillMode {
     Kill,
 }
 
+fn job_result(result: &str) -> &str {
+    match result {
+        "failed" => "fehlgeschlagen",
+        "dependency" => "Abhängigkeit fehlgeschlagen",
+        "timeout" => "Zeitüberschreitung",
+        "canceled" => "abgebrochen",
+        "skipped" => "übersprungen",
+        other => other,
+    }
+}
+
 pub fn describe(e: &ActionError) -> String {
     match e {
         ActionError::PermissionDenied => "Keine Berechtigung".into(),
         ActionError::NotFound => "Nicht mehr vorhanden".into(),
         ActionError::Unsupported => "Diese Aktion ist noch nicht verfügbar".into(),
+        ActionError::JobFailed { result } => {
+            format!("Aktion fehlgeschlagen ({})", job_result(result))
+        }
         ActionError::Other(s) if s == "refused" => {
             "Dieser Prozess kann nicht beendet werden (Systemprozess oder eigener Prozess)".into()
         }
@@ -499,11 +525,11 @@ impl AppsView {
                 column.set_fixed_width(160);
             } else {
                 column.set_fixed_width(match i {
-                1 => 76,
-                2 | 6 => 76,
-                4 => 92,
-                _ => 104,
-            });
+                    1 => 76,
+                    2 | 6 => 76,
+                    4 => 92,
+                    _ => 104,
+                });
             }
             // Sorter nur, damit der Spaltenkopf klickbar ist; sortiert wird selbst.
             column.set_sorter(Some(&gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)));
@@ -639,6 +665,7 @@ impl AppsView {
         self.filter.changed(gtk::FilterChange::Different);
     }
 
+    #[allow(dead_code)]
     pub fn focus_search(&self) {
         self.search.grab_focus();
     }
@@ -835,7 +862,11 @@ mod tests {
         assert_eq!(browser.data.count, 2);
         assert_eq!(browser.children.len(), 1);
         assert_eq!(browser.children[0].children.len(), 1);
-        let editor = apps.children.iter().find(|n| n.key == "app:editor").unwrap();
+        let editor = apps
+            .children
+            .iter()
+            .find(|n| n.key == "app:editor")
+            .unwrap();
         assert!(editor.children.is_empty());
 
         let all = &tree[1];
