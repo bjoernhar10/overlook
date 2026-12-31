@@ -15,7 +15,7 @@ use zbus::OwnedObjectPath;
 
 use crate::error::ActionError;
 use crate::mock::mock_services;
-use crate::model::{ServiceInfo, ServiceScope};
+use crate::model::{ServiceInfo, ServiceScope, UnitKind};
 
 const SYSTEMD: &str = "org.freedesktop.systemd1";
 const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
@@ -48,10 +48,12 @@ pub(crate) struct LoadedUnit {
     pub path: String,
 }
 
-/// Prüft einen Unit-Namen: nur Zeichen aus A-Za-z0-9:_.@- und Endung .service.
+/// Prüft einen Unit-Namen: nur Zeichen aus A-Za-z0-9:_.@- und Endung
+/// .service, .socket oder .timer.
 pub fn valid_unit_name(name: &str) -> bool {
-    name.len() > ".service".len()
-        && name.ends_with(".service")
+    [".service", ".socket", ".timer"]
+        .iter()
+        .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '@' | '-'))
@@ -162,22 +164,52 @@ async fn manager(conn: &Connection) -> Result<zbus::Proxy<'static>, ActionError>
         .map_err(map_zbus_error)
 }
 
+/// Liefert den Typ bekannter systemd-Units. Unbekannte Namen werden nicht gelistet.
+fn known_kind(name: &str) -> Option<UnitKind> {
+    let (base, suffix) = name.rsplit_once('.')?;
+    if base.is_empty() {
+        return None;
+    }
+    match suffix {
+        "service" => Some(UnitKind::Service),
+        "socket" => Some(UnitKind::Socket),
+        "timer" => Some(UnitKind::Timer),
+        "target" | "device" | "mount" | "automount" | "swap" | "path" | "slice" | "scope" => {
+            Some(UnitKind::Other)
+        }
+        _ => None,
+    }
+}
+
+fn selected(name: &str, kinds: &[UnitKind]) -> bool {
+    known_kind(name).is_some_and(|k| kinds.contains(&k))
+}
+
 /// Führt ListUnits und ListUnitFiles zusammen. Auch nicht geladene Units erscheinen.
 pub(crate) fn merge_units(
     loaded: Vec<LoadedUnit>,
     files: Vec<(String, String)>,
     props: &BTreeMap<String, (Option<i32>, Option<u64>)>,
+    kinds: &[UnitKind],
 ) -> Vec<ServiceInfo> {
     let mut map: BTreeMap<String, ServiceInfo> = BTreeMap::new();
     for (path, state) in files {
         let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-        if !name.ends_with(".service") || name.ends_with("@.service") {
+        if !selected(&name, kinds) {
+            continue;
+        }
+        // Vorlagen ohne Instanz (z. B. getty@.service) sind nicht direkt startbar.
+        if name
+            .rsplit_once('.')
+            .is_some_and(|(base, _)| base.ends_with('@'))
+        {
             continue;
         }
         map.insert(
             name.clone(),
             ServiceInfo {
                 description: name.clone(),
+                kind: UnitKind::from_name(&name),
                 name,
                 active_state: "inactive".into(),
                 sub_state: "dead".into(),
@@ -188,7 +220,7 @@ pub(crate) fn merge_units(
         );
     }
     for u in loaded {
-        if !u.name.ends_with(".service") {
+        if !selected(&u.name, kinds) {
             continue;
         }
         let (pid, mem) = props.get(&u.name).copied().unwrap_or((None, None));
@@ -200,6 +232,7 @@ pub(crate) fn merge_units(
             unit_file_state: String::new(),
             pid: None,
             mem_bytes: None,
+            kind: UnitKind::from_name(&u.name),
         });
         if !u.description.is_empty() {
             entry.description = u.description;
@@ -256,7 +289,13 @@ async fn join_all<T>(futs: impl Iterator<Item = impl Future<Output = T>>) -> Vec
     out.into_iter().flatten().collect()
 }
 
-async fn list_async(scope: ServiceScope) -> Result<Vec<ServiceInfo>, ActionError> {
+async fn list_async(
+    scope: ServiceScope,
+    kinds: &[UnitKind],
+) -> Result<Vec<ServiceInfo>, ActionError> {
+    if kinds.is_empty() {
+        return Ok(Vec::new());
+    }
     let conn = connect(scope).await?;
     let mgr = manager(&conn).await?;
     let units: Vec<UnitRow> = mgr.call("ListUnits", &()).await.map_err(map_zbus_error)?;
@@ -293,7 +332,7 @@ async fn list_async(scope: ServiceScope) -> Result<Vec<ServiceInfo>, ActionError
         .await;
         props.extend(results);
     }
-    Ok(merge_units(loaded, files, &props))
+    Ok(merge_units(loaded, files, &props, kinds))
 }
 
 /// Ordnet das Ergebnis aus dem Signal JobRemoved einem Aktionsergebnis zu.
@@ -438,16 +477,36 @@ async fn unit_files_action(
     }
 }
 
-/// Liefert alle Dienste des gewählten Bereichs von systemd über D-Bus.
+/// Liefert alle Dienste (.service) des gewählten Bereichs von systemd über D-Bus.
 ///
 /// Ist kein Bus oder kein systemd erreichbar, wird ein Fehler geliefert, kein Panic.
 pub fn list(scope: ServiceScope) -> Result<Vec<ServiceInfo>, ActionError> {
-    async_io::block_on(list_async(scope))
+    list_units(scope, &[UnitKind::Service])
 }
 
-/// Beispieldienste für Entwicklung und Tests ohne systemd.
+/// Liefert die Units der angegebenen Typen, sortiert nach Name.
+/// Eine leere Auswahl liefert eine leere Liste.
+/// [UnitKind::Other] umfasst die übrigen systemd-Unit-Typen, z. B. target oder mount.
+pub fn list_units(
+    scope: ServiceScope,
+    kinds: &[UnitKind],
+) -> Result<Vec<ServiceInfo>, ActionError> {
+    async_io::block_on(list_async(scope, kinds))
+}
+
+/// Beispieldienste (.service) für Entwicklung und Tests ohne systemd.
 pub fn list_mock(scope: ServiceScope) -> Result<Vec<ServiceInfo>, ActionError> {
     Ok(mock_services(scope))
+}
+
+/// Beispiel-Units der angegebenen Typen, sortiert nach Name.
+pub fn list_units_mock(
+    scope: ServiceScope,
+    kinds: &[UnitKind],
+) -> Result<Vec<ServiceInfo>, ActionError> {
+    let mut units = crate::mock::mock_units(scope);
+    units.retain(|u| kinds.contains(&u.kind));
+    Ok(units)
 }
 
 /// Startet eine Unit, z. B. NetworkManager.service.
@@ -534,7 +593,7 @@ mod tests {
         ];
         let mut props = BTreeMap::new();
         props.insert("alpha.service".into(), (Some(42), Some(1024)));
-        let list = merge_units(units, files, &props);
+        let list = merge_units(units, files, &props, &[UnitKind::Service]);
         let names: Vec<_> = list.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
@@ -554,6 +613,46 @@ mod tests {
         assert_eq!(list[2].description, "zeta.service");
         assert_eq!(list[2].pid, None);
         assert_eq!(list[1].unit_file_state, "");
+    }
+
+    #[test]
+    fn merge_filters_requested_unit_kinds() {
+        let units = vec![
+            loaded("demo.service", "Demo", "active", "running"),
+            loaded("demo.socket", "Socket", "active", "listening"),
+            loaded("multi-user.target", "Target", "active", "active"),
+        ];
+        let files = vec![
+            ("/etc/systemd/system/backup.timer".into(), "disabled".into()),
+            (
+                "/etc/systemd/system/template@.timer".into(),
+                "static".into(),
+            ),
+            ("/etc/systemd/system/README".into(), String::new()),
+        ];
+        let props = BTreeMap::new();
+        let list = merge_units(
+            units.clone(),
+            files.clone(),
+            &props,
+            &[UnitKind::Socket, UnitKind::Timer],
+        );
+        let got: Vec<_> = list.iter().map(|s| (s.name.as_str(), s.kind)).collect();
+        assert_eq!(
+            got,
+            [
+                ("backup.timer", UnitKind::Timer),
+                ("demo.socket", UnitKind::Socket)
+            ]
+        );
+        assert_eq!(list[0].active_state, "inactive");
+        assert_eq!(list[0].sub_state, "dead");
+
+        let other = merge_units(units.clone(), files.clone(), &props, &[UnitKind::Other]);
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].name, "multi-user.target");
+        assert!(merge_units(units, files, &props, &[]).is_empty());
+        assert_eq!(list_units(ServiceScope::System, &[]), Ok(Vec::new()));
     }
 
     #[test]
@@ -615,6 +714,8 @@ mod tests {
     fn validates_unit_names() {
         for ok in [
             "ssh.service",
+            "dbus.socket",
+            "fstrim.timer",
             "getty@tty1.service",
             "a:b_c.service",
             "x-y.service",
@@ -624,8 +725,12 @@ mod tests {
         for bad in [
             "",
             ".service",
+            ".socket",
+            ".timer",
             "ssh",
-            "ssh.socket",
+            "multi-user.target",
+            "bad name.socket",
+            "../x.timer",
             "bad name.service",
             "../x.service",
             "a/b.service",
@@ -649,6 +754,7 @@ mod tests {
             unit_file_state: "disabled".into(),
             pid: None,
             mem_bytes: None,
+            kind: UnitKind::Service,
         };
         assert!(svc.matches(ServiceFilter::Stopped));
         assert!(svc.matches(ServiceFilter::Disabled));

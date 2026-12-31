@@ -206,6 +206,7 @@ pub fn mock_services(scope: ServiceScope) -> Vec<ServiceInfo> {
             unit_file_state: "enabled".into(),
             pid: Some(pid),
             mem_bytes: Some(mem_mib * MIB),
+            kind: UnitKind::from_name(name),
         }
     }
     fn idle(name: &str, description: &str, active: &str, file_state: &str) -> ServiceInfo {
@@ -217,6 +218,7 @@ pub fn mock_services(scope: ServiceScope) -> Vec<ServiceInfo> {
             unit_file_state: file_state.into(),
             pid: None,
             mem_bytes: None,
+            kind: UnitKind::from_name(name),
         }
     }
 
@@ -256,4 +258,78 @@ pub fn mock_services(scope: ServiceScope) -> Vec<ServiceInfo> {
             ),
         ],
     }
+}
+
+/// Beispieldienste sowie Sockets und Timer, sortiert nach Name.
+pub fn mock_units(scope: ServiceScope) -> Vec<ServiceInfo> {
+    fn unit(
+        name: &str,
+        description: &str,
+        active: &str,
+        sub: &str,
+        file_state: &str,
+    ) -> ServiceInfo {
+        ServiceInfo {
+            name: name.into(),
+            description: description.into(),
+            active_state: active.into(),
+            sub_state: sub.into(),
+            unit_file_state: file_state.into(),
+            pid: None,
+            mem_bytes: None,
+            kind: UnitKind::from_name(name),
+        }
+    }
+
+    let mut units = mock_services(scope);
+    match scope {
+        ServiceScope::System => units.extend([
+            unit(
+                "cups.socket",
+                "CUPS Scheduler",
+                "active",
+                "listening",
+                "enabled",
+            ),
+            unit(
+                "dbus.socket",
+                "D-Bus System Message Bus Socket",
+                "active",
+                "listening",
+                "static",
+            ),
+            unit(
+                "fstrim.timer",
+                "Discard unused filesystem blocks once a week",
+                "active",
+                "waiting",
+                "enabled",
+            ),
+            unit(
+                "logrotate.timer",
+                "Daily rotation of log files",
+                "inactive",
+                "dead",
+                "disabled",
+            ),
+        ]),
+        ServiceScope::User => units.extend([
+            unit(
+                "pipewire.socket",
+                "PipeWire Multimedia System Sockets",
+                "active",
+                "listening",
+                "enabled",
+            ),
+            unit(
+                "backup.timer",
+                "Daily backup",
+                "active",
+                "waiting",
+                "enabled",
+            ),
+        ]),
+    }
+    units.sort_by(|a, b| a.name.cmp(&b.name));
+    units
 }

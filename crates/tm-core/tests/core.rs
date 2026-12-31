@@ -52,6 +52,7 @@ fn service_filters() {
         unit_file_state: file.into(),
         pid: None,
         mem_bytes: None,
+        kind: UnitKind::Service,
     };
     let cases = [
         (
@@ -133,7 +134,7 @@ fn service_actions_reject_invalid_names() {
     assert_eq!(services::start(scope, "ssh"), invalid);
     assert_eq!(services::stop(scope, "bad name.service"), invalid);
     assert_eq!(services::restart(scope, "../x.service"), invalid);
-    assert_eq!(services::enable(scope, "x.socket"), invalid);
+    assert_eq!(services::enable(scope, "x.target"), invalid);
 }
 
 #[test]
@@ -159,4 +160,61 @@ fn real_sampler_starts_with_zero_rates() {
     assert!(second.ts_ms >= first.ts_ms);
     assert!(!second.processes.is_empty());
     assert_ne!(second.processes, mock_snapshot().processes);
+}
+
+const UNITS_FIXTURE: &str = include_str!("../fixtures/units.json");
+
+#[test]
+fn units_fixture_matches_mock() {
+    let mut all = Vec::new();
+    for scope in [ServiceScope::System, ServiceScope::User] {
+        let units = services::list_units_mock(
+            scope,
+            &[
+                UnitKind::Service,
+                UnitKind::Socket,
+                UnitKind::Timer,
+                UnitKind::Other,
+            ],
+        )
+        .unwrap();
+        assert!((1..=2).contains(&units.iter().filter(|u| u.kind == UnitKind::Socket).count()));
+        assert!((1..=2).contains(&units.iter().filter(|u| u.kind == UnitKind::Timer).count()));
+        for u in &units {
+            assert_eq!(u.kind, UnitKind::from_name(&u.name));
+            assert!(services::valid_unit_name(&u.name));
+        }
+        assert!(units.windows(2).all(|w| w[0].name < w[1].name));
+
+        let mut only_services = services::list_mock(scope).unwrap();
+        only_services.sort_by(|a, b| a.name.cmp(&b.name));
+        assert!(only_services.iter().all(|s| s.kind == UnitKind::Service));
+        assert_eq!(
+            services::list_units_mock(scope, &[UnitKind::Service]).unwrap(),
+            only_services
+        );
+        all.extend(units);
+    }
+    let fixture: Vec<ServiceInfo> = serde_json::from_str(UNITS_FIXTURE).unwrap();
+    assert_eq!(fixture, all);
+    assert_eq!(
+        UNITS_FIXTURE,
+        serde_json::to_string_pretty(&all).unwrap() + "\n"
+    );
+}
+
+#[test]
+fn service_info_without_kind_defaults_to_service() {
+    let old = r#"{
+        "name": "demo.service",
+        "description": "Demo",
+        "active_state": "active",
+        "sub_state": "running",
+        "unit_file_state": "enabled",
+        "pid": 42,
+        "mem_bytes": 1024
+    }"#;
+    let info: ServiceInfo = serde_json::from_str(old).unwrap();
+    assert_eq!(info.kind, UnitKind::Service);
+    assert_eq!(UnitKind::default(), UnitKind::Service);
 }

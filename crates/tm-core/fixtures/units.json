@@ -1,0 +1,162 @@
+[
+  {
+    "name": "NetworkManager.service",
+    "description": "Network Manager",
+    "active_state": "active",
+    "sub_state": "running",
+    "unit_file_state": "enabled",
+    "pid": 612,
+    "mem_bytes": 25165824,
+    "kind": "Service"
+  },
+  {
+    "name": "avahi-daemon.service",
+    "description": "Avahi mDNS/DNS-SD Stack",
+    "active_state": "active",
+    "sub_state": "running",
+    "unit_file_state": "enabled",
+    "pid": 534,
+    "mem_bytes": 5242880,
+    "kind": "Service"
+  },
+  {
+    "name": "bluetooth.service",
+    "description": "Bluetooth service",
+    "active_state": "inactive",
+    "sub_state": "dead",
+    "unit_file_state": "disabled",
+    "pid": null,
+    "mem_bytes": null,
+    "kind": "Service"
+  },
+  {
+    "name": "cups.socket",
+    "description": "CUPS Scheduler",
+    "active_state": "active",
+    "sub_state": "listening",
+    "unit_file_state": "enabled",
+    "pid": null,
+    "mem_bytes": null,
+    "kind": "Socket"
+  },
+  {
+    "name": "dbus.socket",
+    "description": "D-Bus System Message Bus Socket",
+    "active_state": "active",
+    "sub_state": "listening",
+    "unit_file_state": "static",
+    "pid": null,
+    "mem_bytes": null,
+    "kind": "Socket"
+  },
+  {
+    "name": "fstrim.timer",
+    "description": "Discard unused filesystem blocks once a week",
+    "active_state": "active",
+    "sub_state": "waiting",
+    "unit_file_state": "enabled",
+    "pid": null,
+    "mem_bytes": null,
+    "kind": "Timer"
+  },
+  {
+    "name": "logrotate.timer",
+    "description": "Daily rotation of log files",
+    "active_state": "inactive",
+    "sub_state": "dead",
+    "unit_file_state": "disabled",
+    "pid": null,
+    "mem_bytes": null,
+    "kind": "Timer"
+  },
+  {
+    "name": "polkit.service",
+    "description": "Authorization Manager",
+    "active_state": "active",
+    "sub_state": "running",
+    "unit_file_state": "enabled",
+    "pid": 715,
+    "mem_bytes": 22020096,
+    "kind": "Service"
+  },
+  {
+    "name": "smartd.service",
+    "description": "Self Monitoring and Reporting Technology",
+    "active_state": "failed",
+    "sub_state": "failed",
+    "unit_file_state": "enabled",
+    "pid": null,
+    "mem_bytes": null,
+    "kind": "Service"
+  },
+  {
+    "name": "tailscaled.service",
+    "description": "Tailscale node agent",
+    "active_state": "active",
+    "sub_state": "running",
+    "unit_file_state": "enabled",
+    "pid": 648,
+    "mem_bytes": 48234496,
+    "kind": "Service"
+  },
+  {
+    "name": "upower.service",
+    "description": "Daemon for power management",
+    "active_state": "active",
+    "sub_state": "running",
+    "unit_file_state": "enabled",
+    "pid": 702,
+    "mem_bytes": 9437184,
+    "kind": "Service"
+  },
+  {
+    "name": "backup.timer",
+    "description": "Daily backup",
+    "active_state": "active",
+    "sub_state": "waiting",
+    "unit_file_state": "enabled",
+    "pid": null,
+    "mem_bytes": null,
+    "kind": "Timer"
+  },
+  {
+    "name": "pipewire.service",
+    "description": "PipeWire Multimedia Service",
+    "active_state": "active",
+    "sub_state": "running",
+    "unit_file_state": "enabled",
+    "pid": 1230,
+    "mem_bytes": 14680064,
+    "kind": "Service"
+  },
+  {
+    "name": "pipewire.socket",
+    "description": "PipeWire Multimedia System Sockets",
+    "active_state": "active",
+    "sub_state": "listening",
+    "unit_file_state": "enabled",
+    "pid": null,
+    "mem_bytes": null,
+    "kind": "Socket"
+  },
+  {
+    "name": "plasma-kwin_wayland.service",
+    "description": "KDE KWin Wayland Compositor",
+    "active_state": "active",
+    "sub_state": "running",
+    "unit_file_state": "enabled",
+    "pid": 1260,
+    "mem_bytes": 325058560,
+    "kind": "Service"
+  },
+  {
+    "name": "syncthing.service",
+    "description": "Syncthing - Open Source Continuous File Synchronization",
+    "active_state": "inactive",
+    "sub_state": "dead",
+    "unit_file_state": "disabled",
+    "pid": null,
+    "mem_bytes": null,
+    "kind": "Service"
+  }
+]

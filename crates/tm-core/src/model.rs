@@ -159,6 +159,31 @@ pub enum ServiceFilter {
     Disabled,
 }
 
+/// Typ einer systemd-Unit, abgeleitet aus der Endung des Namens.
+#[derive(Debug, Clone, Copy, Default, Eq, Hash, Serialize, Deserialize, PartialEq)]
+pub enum UnitKind {
+    #[default]
+    Service,
+    Socket,
+    Timer,
+    Other,
+}
+
+impl UnitKind {
+    /// Bestimmt den Typ anhand der Endung des Unit-Namens.
+    pub fn from_name(name: &str) -> Self {
+        if name.ends_with(".service") {
+            Self::Service
+        } else if name.ends_with(".socket") {
+            Self::Socket
+        } else if name.ends_with(".timer") {
+            Self::Timer
+        } else {
+            Self::Other
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ServiceInfo {
     pub name: String,
@@ -171,6 +196,9 @@ pub struct ServiceInfo {
     pub unit_file_state: String,
     pub pid: Option<i32>,
     pub mem_bytes: Option<u64>,
+    /// Typ der Unit; fehlt das Feld in älteren JSON-Daten, gilt Service.
+    #[serde(default)]
+    pub kind: UnitKind,
 }
 
 impl ServiceInfo {
