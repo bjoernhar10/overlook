@@ -44,7 +44,7 @@ cargo build --release --locked -p tm-core -p tm-cli -p tm-helper
 Manuelle Installation des Backends:
 
 ```sh
-sudo install -Dm755 target/release/tm-cli /usr/bin/tm-cli
+sudo install -Dm755 target/release/tm-cli /usr/bin/linux-taskmanager-cli
 sudo install -Dm755 target/release/tm-helper /usr/lib/linux-taskmanager/tm-helper
 sudo install -Dm644 packaging/polkit/io.github.bjoernhar10.taskmanager.policy \
   /usr/share/polkit-1/actions/io.github.bjoernhar10.taskmanager.policy

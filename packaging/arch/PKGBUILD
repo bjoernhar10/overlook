@@ -8,7 +8,7 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/bjoernhar10/linux-taskmanager"
 license=('GPL-3.0-or-later')
 depends=('gtk4' 'libadwaita' 'polkit' 'systemd-libs')
-makedepends=('rust' 'cargo')
+makedepends=('cargo' 'git')
 source=("${pkgname}::git+${url}.git#tag=v${pkgver}")
 sha256sums=('SKIP')
 
@@ -24,17 +24,22 @@ prepare() {
 build() {
   cd "$pkgname"
   export CARGO_TARGET_DIR="$srcdir/$pkgname/target"
-  cargo build --release --locked --workspace
+  cargo build --release --frozen --workspace
 }
 
 package() {
   cd "$pkgname"
   install -Dm755 "target/release/$_ui_binary" "$pkgdir/usr/bin/linux-taskmanager"
   install -Dm755 target/release/tm-helper "$pkgdir/usr/lib/linux-taskmanager/tm-helper"
-  install -Dm755 target/release/tm-cli "$pkgdir/usr/bin/tm-cli"
+  install -Dm755 target/release/tm-cli "$pkgdir/usr/bin/linux-taskmanager-cli"
   install -Dm644 packaging/polkit/io.github.bjoernhar10.taskmanager.policy \
     "$pkgdir/usr/share/polkit-1/actions/io.github.bjoernhar10.taskmanager.policy"
   install -Dm644 packaging/linux/io.github.bjoernhar10.TaskManager.desktop \
     "$pkgdir/usr/share/applications/io.github.bjoernhar10.TaskManager.desktop"
+  # Icons kommen aus crates/tm-ui (Lukas), packaging/icons/
+  install -Dm644 packaging/icons/io.github.bjoernhar10.TaskManager.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.bjoernhar10.TaskManager.svg"
+  install -Dm644 packaging/icons/io.github.bjoernhar10.TaskManager-symbolic.svg \
+    "$pkgdir/usr/share/icons/hicolor/symbolic/apps/io.github.bjoernhar10.TaskManager-symbolic.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
