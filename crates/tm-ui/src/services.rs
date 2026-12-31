@@ -217,7 +217,7 @@ impl ServicesView {
                 label.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 if numeric {
                     label.set_xalign(1.0);
-                    label.set_margin_end(6);
+                    label.set_margin_end(if i == 5 { 18 } else { 6 });
                     label.add_css_class("num");
                 } else {
                     label.set_xalign(0.0);
@@ -331,7 +331,7 @@ impl ServicesView {
             if *expand {
                 column.set_expand(true);
             } else {
-                column.set_fixed_width(*width);
+                column.set_fixed_width(if i == 5 { 124 } else { *width });
             }
             column.set_sorter(Some(&gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)));
             view.append_column(&column);
@@ -387,9 +387,7 @@ impl ServicesView {
         let hint = gtk::Label::new(Some("Beispieldaten"));
         hint.add_css_class("hint");
         hint.set_visible(false);
-        hint.set_tooltip_text(Some(
-            "systemd ist nicht erreichbar oder TM_MOCK=1 ist gesetzt",
-        ));
+        hint.set_tooltip_text(Some("Es werden Beispieldaten angezeigt."));
         bar.append(&chips);
         bar.append(&hint);
         bar.append(&summary);
@@ -646,6 +644,16 @@ impl ServicesView {
                 Err(e) => (t.toast)(format!("Benutzerdienste: {}", describe(&e))),
             }
             t.hint.set_visible(lists.mock);
+            if lists.dbus_fallback {
+                t.hint.set_label("D-Bus nicht erreichbar – Beispieldaten");
+                t.hint.set_tooltip_text(Some(
+                    "Die Dienste konnten nicht geladen werden. Bitte später neu laden.",
+                ));
+            } else {
+                t.hint.set_label("Beispieldaten");
+                t.hint
+                    .set_tooltip_text(Some("Es werden Beispieldaten angezeigt."));
+            }
             t.rebuild();
         });
     }

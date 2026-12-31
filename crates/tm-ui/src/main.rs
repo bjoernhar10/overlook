@@ -41,11 +41,39 @@ struct Options {
 }
 
 fn parse_args() -> Options {
+    parse_args_from(
+        std::env::args_os()
+            .skip(1)
+            .map(|a| a.to_string_lossy().into_owned()),
+    )
+}
+
+const HELP: &str =
+    "Verwendung: overlook [--help | --version] [--screenshot-dir VERZEICHNIS] [--screenshot-after SEKUNDEN]";
+
+fn early_output<I: IntoIterator<Item = String>>(args: I) -> Option<String> {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                return Some(format!("Overlook {}", env!("CARGO_PKG_VERSION")));
+            }
+            "--help" | "-h" => return Some(HELP.to_owned()),
+            "--screenshot-dir" | "--screenshot-after" => {
+                args.next();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Options {
     let mut opts = Options {
         screenshot_dir: None,
         screenshot_after: 62,
     };
-    let mut args = std::env::args().skip(1).collect::<Vec<_>>().into_iter();
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--screenshot-dir" => opts.screenshot_dir = args.next().map(PathBuf::from),
@@ -140,6 +168,8 @@ impl SimpleComponent for App {
         window: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        gtk::Window::set_default_icon_name(APP_ID);
+        window.set_icon_name(Some(APP_ID));
         load_css();
 
         let header = adw::HeaderBar::new();
@@ -331,6 +361,7 @@ impl SimpleComponent for App {
             Msg::About => {
                 let about = adw::AboutDialog::builder()
                     .application_name("Overlook")
+                    .application_icon(APP_ID)
                     .version(env!("CARGO_PKG_VERSION"))
                     .license_type(gtk::License::Gpl30)
                     .comments("Leistung, Apps und Dienste im Blick.")
@@ -417,9 +448,62 @@ impl App {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if let Some(output) = early_output(args) {
+        println!("{output}");
+        std::process::exit(0);
+    }
     let opts = parse_args();
     // GTK darf die eigenen Optionen nicht sehen.
     let app = RelmApp::new(APP_ID);
-    app.with_args(vec![std::env::args().next().unwrap_or_default()])
-        .run::<App>(opts);
+    let argv0 = std::env::args_os()
+        .next()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    app.with_args(vec![argv0]).run::<App>(opts);
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn version_and_help_arguments() {
+        for flag in ["--version", "-V"] {
+            assert_eq!(
+                early_output(args(&[flag])),
+                Some(format!("Overlook {}", env!("CARGO_PKG_VERSION")))
+            );
+        }
+        for flag in ["--help", "-h"] {
+            assert_eq!(early_output(args(&[flag])).as_deref(), Some(HELP));
+        }
+        assert_eq!(early_output(args(&[])), None);
+        assert_eq!(early_output(args(&["--screenshot-dir", "--help"])), None);
+        assert_eq!(early_output(args(&["--unknown"])), None);
+    }
+
+    #[test]
+    fn screenshot_arguments() {
+        let defaults = parse_args_from(args(&[]));
+        assert_eq!(defaults.screenshot_dir, None);
+        assert_eq!(defaults.screenshot_after, 62);
+        let opts = parse_args_from(args(&[
+            "--screenshot-dir",
+            "shots",
+            "--screenshot-after",
+            "3",
+            "--unknown",
+        ]));
+        assert_eq!(opts.screenshot_dir, Some(PathBuf::from("shots")));
+        assert_eq!(opts.screenshot_after, 3);
+    }
 }

@@ -594,3 +594,12 @@ dialog.about .main-page .app-version {
 toast button {
   border-radius: var(--radius-small);
 }
+
+/* Abstand der letzten Tabellenspalte zum rechten Rand */
+columnview.data-view > listview > row > cell:last-child {
+  padding-right: 16px;
+}
+
+columnview.data-view > header > button:last-child {
+  padding-right: 16px;
+}

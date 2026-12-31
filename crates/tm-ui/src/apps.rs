@@ -452,7 +452,7 @@ impl AppsView {
                 label.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 if numeric {
                     label.set_xalign(1.0);
-                    label.set_margin_end(6);
+                    label.set_margin_end(if i == 7 { 18 } else { 6 });
                     label.add_css_class("num");
                 } else {
                     label.set_xalign(0.0);
@@ -528,6 +528,7 @@ impl AppsView {
                     1 => 76,
                     2 | 6 => 76,
                     4 => 92,
+                    7 => 124,
                     _ => 104,
                 });
             }

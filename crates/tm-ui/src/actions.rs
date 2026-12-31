@@ -71,6 +71,8 @@ pub struct ServiceLists {
     pub user: Result<Vec<tm_core::ServiceInfo>, ActionError>,
     /// true, wenn Beispieldaten verwendet werden.
     pub mock: bool,
+    /// true, wenn D-Bus nicht erreichbar ist und deshalb Beispieldaten kommen.
+    pub dbus_fallback: bool,
 }
 
 fn mock_forced() -> bool {
@@ -97,12 +99,14 @@ pub async fn service_lists() -> ServiceLists {
                 system: services::list_units_mock(ServiceScope::System, KINDS),
                 user: services::list_units_mock(ServiceScope::User, KINDS),
                 mock: true,
+                dbus_fallback: false,
             }
         } else {
             ServiceLists {
                 system: services::list_units(ServiceScope::System, KINDS),
                 user: services::list_units(ServiceScope::User, KINDS),
                 mock: false,
+                dbus_fallback: false,
             }
         }
     })
@@ -114,18 +118,29 @@ pub async fn service_lists() -> ServiceLists {
                 system: Err(e.clone()),
                 user: Err(e),
                 mock: false,
+                dbus_fallback: false,
             }
         }
     };
     if !lists.mock && (dbus_missing(&lists.system) || dbus_missing(&lists.user)) {
-        if let Ok(fallback) = blocking(|| ServiceLists {
-            system: services::list_units_mock(ServiceScope::System, KINDS),
-            user: services::list_units_mock(ServiceScope::User, KINDS),
-            mock: true,
+        let system_missing = dbus_missing(&lists.system);
+        let user_missing = dbus_missing(&lists.user);
+        if let Ok((system, user)) = blocking(move || {
+            (
+                system_missing.then(|| services::list_units_mock(ServiceScope::System, KINDS)),
+                user_missing.then(|| services::list_units_mock(ServiceScope::User, KINDS)),
+            )
         })
         .await
         {
-            lists = fallback;
+            if let Some(system) = system {
+                lists.system = system;
+            }
+            if let Some(user) = user {
+                lists.user = user;
+            }
+            lists.mock = true;
+            lists.dbus_fallback = true;
         }
     }
     lists
