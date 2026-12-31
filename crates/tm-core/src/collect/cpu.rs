@@ -86,12 +86,12 @@ impl CpuCollector {
         let stat = match fs::read_to_string(self.root.proc.join("stat")) {
             Ok(t) => parse_stat(&t),
             Err(e) => {
-                debug_log(&format!("cpu: /proc/stat nicht lesbar: {e}"));
+                debug_log(&format!("cpu: /proc/stat not readable: {e}"));
                 StatSample::default()
             }
         };
 
-        let (total_pct, per_core_pct) = match &self.prev {
+        let (total_pct, per_core_pct): (Option<f32>, Vec<Option<f32>>) = match &self.prev {
             Some(prev) => {
                 let total = match (stat.total, prev.total) {
                     (Some(cur), Some(p)) => cur.usage_since(&p),
@@ -108,9 +108,9 @@ impl CpuCollector {
                             .unwrap_or(0.0)
                     })
                     .collect::<Vec<_>>();
-                (total, per_core)
+                (Some(total), per_core.into_iter().map(Some).collect())
             }
-            None => (0.0, vec![0.0; stat.cores.len()]),
+            None => (None, vec![None; stat.cores.len()]),
         };
         let threads_seen = stat.cores.len();
         self.prev = Some(stat);
@@ -154,7 +154,7 @@ fn parse_model(cpuinfo: &str) -> String {
             }
         }
     }
-    "Unbekannte CPU".into()
+    "Unknown CPU".into()
 }
 
 fn count_cores(cpuinfo: &str, root: &SysRoot, threads: usize) -> u16 {

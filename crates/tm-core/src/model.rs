@@ -26,10 +26,11 @@ pub struct CpuStats {
     /// `cpu`
     pub id: String,
     pub model: String,
-    /// Gesamtauslastung in Prozent (0–100).
-    pub total_pct: f32,
-    /// Auslastung je logischem Thread in Prozent (0–100).
-    pub per_core_pct: Vec<f32>,
+    /// Total utilisation in percent (0-100). `None` on the first tick, because
+    /// a rate needs two samples.
+    pub total_pct: Option<f32>,
+    /// Utilisation per logical thread in percent (0-100). `None` on the first tick.
+    pub per_core_pct: Vec<Option<f32>>,
     pub freq_mhz: Option<u32>,
     pub temp_c: Option<f32>,
     /// Physische Kerne.
@@ -64,9 +65,12 @@ pub struct DiskStats {
     pub name: String,
     pub model: String,
     pub kind: DiskKind,
-    pub read_bps: u64,
-    pub write_bps: u64,
-    pub busy_pct: f32,
+    /// Bytes per second. `None` on the first tick.
+    pub read_bps: Option<u64>,
+    /// Bytes per second. `None` on the first tick.
+    pub write_bps: Option<u64>,
+    /// Active time in percent (0-100). `None` on the first tick.
+    pub busy_pct: Option<f32>,
     pub temp_c: Option<f32>,
     pub capacity_bytes: Option<u64>,
 }
@@ -86,8 +90,10 @@ pub struct NetStats {
     pub id: String,
     pub iface: String,
     pub kind: NetKind,
-    pub rx_bps: u64,
-    pub tx_bps: u64,
+    /// Received bytes per second (bytes, not bits). `None` on the first tick.
+    pub rx_bps: Option<u64>,
+    /// Sent bytes per second (bytes, not bits). `None` on the first tick.
+    pub tx_bps: Option<u64>,
     pub ipv4: Option<String>,
 }
 
@@ -114,6 +120,32 @@ pub struct GpuStats {
     pub temp_c: Option<f32>,
     pub enc_pct: Option<f32>,
     pub dec_pct: Option<f32>,
+    /// Utilisation per engine class, if the driver or the DRM clients provide it.
+    /// `util_pct` is the maximum across these classes.
+    #[serde(default)]
+    pub engines: Option<Vec<EngineUtil>>,
+}
+
+/// GPU engine class.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineClass {
+    Render,
+    Compute,
+    Copy,
+    /// Video decode.
+    Video,
+    /// Video enhance / encode.
+    VideoEnhance,
+    #[serde(untagged)]
+    Other(String),
+}
+
+/// Utilisation of one engine class in percent (0-100).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EngineUtil {
+    pub class: EngineClass,
+    pub util_pct: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -135,12 +167,20 @@ pub struct ProcInfo {
     /// oder `.desktop`-Dateien. Systemprozesse haben meist `None`.
     /// Die Liste ist flach; den Prozessbaum baut die UI über `ppid`.
     pub app_id: Option<String>,
-    /// Anteil an der gesamten CPU-Kapazität in Prozent (0–100).
-    pub cpu_pct: f32,
+    /// Share of the total CPU capacity in percent (0-100, Windows style:
+    /// 100 % = all logical threads of the CPU busy). `None` on the first tick
+    /// and for processes that did not exist in the previous sample.
+    pub cpu_pct: Option<f32>,
+    /// Memory in bytes: proportional set size (PSS) from `smaps_rollup` when
+    /// readable, otherwise resident set size (RSS). PSS splits shared pages
+    /// between the processes that share them, so summing it over an app group
+    /// does not count shared pages twice.
     pub mem_bytes: u64,
     pub swap_bytes: u64,
-    /// Lesen und Schreiben zusammen, in Byte pro Sekunde.
-    pub disk_bps: u64,
+    /// Read and write combined, in bytes per second. `None` when
+    /// `/proc/<pid>/io` is not readable (processes of other users) and on the
+    /// first tick.
+    pub disk_bps: Option<u64>,
     pub gpu_pct: Option<f32>,
     pub gpu_mem_bytes: Option<u64>,
 }
@@ -228,5 +268,35 @@ impl Snapshot {
     /// Liest einen Snapshot aus JSON, zum Beispiel die Fixture für UI-Tests.
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_class_serialises_lowercase() {
+        assert_eq!(
+            serde_json::to_string(&EngineClass::VideoEnhance).unwrap(),
+            "\"videoenhance\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EngineClass::Compute).unwrap(),
+            "\"compute\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EngineClass::Other("foo".into())).unwrap(),
+            "\"foo\""
+        );
+        let c: EngineClass = serde_json::from_str("\"render\"").unwrap();
+        assert_eq!(c, EngineClass::Render);
+    }
+
+    #[test]
+    fn gpu_stats_without_engines_field_still_parses() {
+        let json = r#"{"id":"gpu:x","name":"n","vendor":"Intel","driver":null,"util_pct":null,"vram_used_bytes":null,"vram_total_bytes":null,"clock_mhz":null,"power_w":null,"temp_c":null,"enc_pct":null,"dec_pct":null}"#;
+        let g: GpuStats = serde_json::from_str(json).unwrap();
+        assert_eq!(g.engines, None);
     }
 }

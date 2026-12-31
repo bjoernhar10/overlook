@@ -9,9 +9,12 @@ pub mod disk;
 pub mod drm;
 pub mod fans;
 pub mod gpu;
+pub mod idle;
 pub mod mem;
 pub mod net;
+pub mod privread;
 pub mod procs;
+pub mod xe_mem;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -104,19 +107,37 @@ impl Collector {
             .unwrap_or(0);
         let mut gpus = self.gpu.sample(now);
         let (processes, drm_totals) = self.procs.sample(now);
-        // Fallback für GPUs ohne sysfs-Werte (z. B. Intel xe): Summe über alle
-        // DRM-Clients, zugeordnet über drm-pdev.
+        // GPU utilisation:
+        // - device-wide busy from idle residency (xe, i915) or gpu_busy_percent (amdgpu)
+        // - per engine class from DRM fdinfo clients, matched by drm-pdev
+        // The device value is never derived as 0 from empty client data.
         for g in &mut gpus {
             let Some(pdev) = g.id.strip_prefix("gpu:") else {
                 continue;
             };
+            let device_busy = self.gpu.device_busy.get(&g.id).copied();
             if let Some(t) = drm_totals.get(&pdev.to_ascii_lowercase()) {
+                if !t.engines.is_empty() {
+                    g.engines = Some(drm::engine_list(&t.engines));
+                }
+                if g.enc_pct.is_none() {
+                    g.enc_pct = t.enc_pct;
+                }
+                if g.dec_pct.is_none() {
+                    g.dec_pct = t.dec_pct;
+                }
                 if g.util_pct.is_none() {
-                    g.util_pct = t.util_pct;
+                    g.util_pct = device_busy.or(t.util_pct);
                 }
                 if g.vram_used_bytes.is_none() {
                     g.vram_used_bytes = t.vram_used_bytes;
                 }
+            } else if g.util_pct.is_none() {
+                g.util_pct = device_busy;
+            }
+            // If the device-wide value exists it wins over amdgpu? amdgpu already set.
+            if device_busy.is_some() && g.vendor == crate::model::GpuVendor::Intel {
+                g.util_pct = device_busy;
             }
         }
         Snapshot {

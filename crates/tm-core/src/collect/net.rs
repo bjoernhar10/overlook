@@ -45,13 +45,13 @@ impl NetCollector {
                     Some(p) => {
                         let dt = elapsed_secs(*t0, now);
                         (
-                            (c.rx.saturating_sub(p.rx) as f64 / dt).round() as u64,
-                            (c.tx.saturating_sub(p.tx) as f64 / dt).round() as u64,
+                            Some((c.rx.saturating_sub(p.rx) as f64 / dt).round() as u64),
+                            Some((c.tx.saturating_sub(p.tx) as f64 / dt).round() as u64),
                         )
                     }
-                    None => (0, 0),
+                    None => (None, None),
                 },
-                None => (0, 0),
+                None => (None, None),
             };
             current.insert(iface.clone(), c);
             out.push(NetStats {
@@ -64,7 +64,7 @@ impl NetCollector {
             });
         }
         if out.is_empty() && !base.is_dir() {
-            debug_log("net: sys/class/net nicht lesbar");
+            debug_log("net: sys/class/net not readable");
         }
         self.prev = Some((now, current));
         out.sort_by(|a, b| a.iface.cmp(&b.iface));
@@ -100,7 +100,7 @@ fn ipv4_addresses() -> HashMap<String, String> {
     // SAFETY: getifaddrs schreibt bei Erfolg eine verkettete Liste nach ifap,
     // die mit freeifaddrs freigegeben wird.
     if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
-        debug_log("net: getifaddrs fehlgeschlagen");
+        debug_log("net: getifaddrs failed");
         return map;
     }
     let mut cur = ifap;

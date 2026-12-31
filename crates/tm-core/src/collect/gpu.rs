@@ -46,7 +46,7 @@ fn vendor_name(v: GpuVendor) -> &'static str {
         GpuVendor::Amd => "AMD",
         GpuVendor::Intel => "Intel",
         GpuVendor::Nvidia => "NVIDIA",
-        GpuVendor::Other => "Unbekannte",
+        GpuVendor::Other => "Unknown",
     }
 }
 
@@ -78,6 +78,9 @@ struct EnergySample {
 pub struct GpuCollector {
     root: SysRoot,
     energy: HashMap<String, EnergySample>,
+    idle: super::idle::IdleTracker,
+    /// Device-wide busy percentage per GPU id from the last sample.
+    pub(crate) device_busy: HashMap<String, f32>,
 }
 
 impl GpuCollector {
@@ -85,6 +88,8 @@ impl GpuCollector {
         Self {
             root,
             energy: HashMap::new(),
+            idle: super::idle::IdleTracker::default(),
+            device_busy: HashMap::new(),
         }
     }
 
@@ -92,6 +97,7 @@ impl GpuCollector {
         let drm = self.root.sys.join("class/drm");
         let mut out = Vec::new();
         let mut nvidia_cards = Vec::new();
+        self.device_busy.clear();
         for card in list_dir(&drm) {
             let cname = file_name(&card);
             if !is_card(&cname) {
@@ -121,12 +127,26 @@ impl GpuCollector {
                 temp_c: None,
                 enc_pct: None,
                 dec_pct: None,
+                engines: None,
             };
             match vendor {
                 GpuVendor::Amd => self.read_amd(&dev, &mut g, now),
+                // Intel device-wide busy is filled below from idle residency.
                 GpuVendor::Intel => self.read_intel(&card, &dev, driver.as_deref(), &mut g, now),
                 GpuVendor::Nvidia => nvidia_cards.push(out.len()),
                 GpuVendor::Other => {}
+            }
+            if vendor == GpuVendor::Intel {
+                let files = super::idle::residency_files(&card, &dev, driver.as_deref());
+                if let Some(b) = self.idle.sample(&files, now) {
+                    self.device_busy.insert(id.clone(), b);
+                }
+                if self.root.is_system() && driver.as_deref() == Some("xe") {
+                    if let Some((used, total)) = super::xe_mem::query_vram(&pci) {
+                        g.vram_used_bytes = Some(used);
+                        g.vram_total_bytes = Some(total);
+                    }
+                }
             }
             if vendor == GpuVendor::Nvidia {
                 // Werte kommen, falls möglich, von nvidia-smi.
@@ -265,6 +285,10 @@ impl GpuCollector {
             }
         }
         let uj = energy?;
+        // A constant zero counter means the driver could not read the telemetry.
+        if uj == 0 {
+            return None;
+        }
         let prev = self.energy.insert(
             id.to_string(),
             EnergySample {
@@ -407,7 +431,7 @@ fn nvidia_smi() -> Option<Vec<NvidiaRow>> {
     match out {
         Ok(o) if o.status.success() => Some(parse_nvidia_csv(&String::from_utf8_lossy(&o.stdout))),
         Ok(_) => {
-            debug_log("gpu: nvidia-smi meldete einen Fehler");
+            debug_log("gpu: nvidia-smi reported an error");
             None
         }
         Err(_) => None,

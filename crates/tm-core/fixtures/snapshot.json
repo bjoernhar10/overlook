@@ -123,13 +123,14 @@
       "power_w": 36.8,
       "temp_c": 59.0,
       "enc_pct": null,
-      "dec_pct": null
+      "dec_pct": null,
+      "engines": null
     }
   ],
   "fans": [
     {
       "id": "fan:hwmon2/fan1",
-      "label": "GPU-Lüfter",
+      "label": "GPU Fan",
       "rpm": 0
     }
   ],

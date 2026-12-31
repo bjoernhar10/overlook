@@ -1,19 +1,23 @@
-//! Fehler von Prozess- und Dienstaktionen.
+//! Errors of process and service actions.
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ActionError {
-    /// Fehlende Berechtigung; die UI kann nach Rückfrage eine privilegierte Aktion anbieten.
-    #[error("Keine Berechtigung")]
+    /// Missing permission; the UI may offer a privileged action after confirmation.
+    #[error("Permission denied")]
     PermissionDenied,
-    /// Prozess oder Dienst existiert nicht (mehr).
-    #[error("Nicht gefunden")]
+    /// Process or service does not exist (any more).
+    #[error("Not found")]
     NotFound,
-    /// Aktion wird (noch) nicht unterstützt.
-    #[error("Nicht unterstützt")]
+    /// Action is not supported (yet).
+    #[error("Not supported")]
     Unsupported,
-    /// systemd hat den Job beendet, ohne ihn erfolgreich auszuführen.
-    /// Mögliche Werte: failed, dependency, timeout, canceled.
-    #[error("systemd-Job fehlgeschlagen: {result}")]
+    /// The system D-Bus or the systemd connection could not be reached.
+    /// The message contains "D-Bus".
+    #[error("D-Bus unavailable: {0}")]
+    BusUnavailable(String),
+    /// systemd finished the job without executing it successfully.
+    /// Possible values: failed, dependency, timeout, canceled.
+    #[error("systemd job failed: {result}")]
     JobFailed { result: String },
     #[error("{0}")]
     Other(String),
