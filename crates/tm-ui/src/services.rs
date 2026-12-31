@@ -1,26 +1,25 @@
-//! Dienste: System- und Benutzerdienste mit Filtern, Suche und Aktionen.
+//! Services view: system and user systemd units with filters, search, and actions.
 
 use std::cell::{Cell, RefCell};
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::actions;
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use tm_core::{ServiceFilter, ServiceInfo, ServiceScope};
 
-use crate::apps::describe;
+use crate::actions;
+use crate::apps::{cmp_opt_dir, describe};
 use crate::format;
 use crate::row::{reconcile, Row, RowKind, ServiceData};
 
 const FILTERS: [(ServiceFilter, &str); 4] = [
-    (ServiceFilter::Running, "Laufend"),
-    (ServiceFilter::Failed, "Fehlgeschlagen"),
-    (ServiceFilter::Stopped, "Gestoppt"),
-    (ServiceFilter::Disabled, "Deaktiviert"),
+    (ServiceFilter::Running, "Running"),
+    (ServiceFilter::Failed, "Failed"),
+    (ServiceFilter::Stopped, "Stopped"),
+    (ServiceFilter::Disabled, "Disabled"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,25 +33,25 @@ enum Action {
 
 fn status_text(s: &ServiceInfo) -> (&'static str, &'static str) {
     if s.active_state == "failed" {
-        ("Fehlgeschlagen", "status-failed")
+        ("Failed", "status-failed")
     } else if s.sub_state == "running" {
-        ("Läuft", "status-running")
+        ("Running", "status-running")
     } else if s.active_state == "activating" {
-        ("Startet", "status-running")
+        ("Starting", "status-running")
     } else {
-        ("Gestoppt", "status-stopped")
+        ("Stopped", "status-stopped")
     }
 }
 
 fn unit_file_text(s: &str) -> &'static str {
     match s {
-        "enabled" => "Aktiviert",
-        "enabled-runtime" => "Aktiviert (Laufzeit)",
-        "disabled" => "Deaktiviert",
-        "static" => "Statisch",
-        "masked" => "Maskiert",
-        "indirect" => "Indirekt",
-        "generated" => "Generiert",
+        "enabled" => "Enabled",
+        "enabled-runtime" => "Enabled (runtime)",
+        "disabled" => "Disabled",
+        "static" => "Static",
+        "masked" => "Masked",
+        "indirect" => "Indirect",
+        "generated" => "Generated",
         "alias" => "Alias",
         _ => "–",
     }
@@ -106,6 +105,52 @@ fn row_of(obj: &glib::Object) -> Option<Row> {
     } else {
         obj.clone().downcast::<Row>().ok()
     }
+}
+
+fn sort_services(items: &mut [&ServiceInfo], sort: Option<(usize, bool)>) {
+    let (col, desc) = sort.unwrap_or((0, false));
+    items.sort_by(|a, b| {
+        let primary = match col {
+            1 => {
+                let o = a
+                    .description
+                    .to_lowercase()
+                    .cmp(&b.description.to_lowercase());
+                if desc {
+                    o.reverse()
+                } else {
+                    o
+                }
+            }
+            2 => {
+                let o = status_text(a).0.cmp(status_text(b).0);
+                if desc {
+                    o.reverse()
+                } else {
+                    o
+                }
+            }
+            3 => {
+                let o = unit_file_text(&a.unit_file_state).cmp(unit_file_text(&b.unit_file_state));
+                if desc {
+                    o.reverse()
+                } else {
+                    o
+                }
+            }
+            4 => cmp_opt_dir(a.pid, b.pid, desc),
+            5 => cmp_opt_dir(a.mem_bytes, b.mem_bytes, desc),
+            _ => {
+                let o = a.name.to_lowercase().cmp(&b.name.to_lowercase());
+                if desc {
+                    o.reverse()
+                } else {
+                    o
+                }
+            }
+        };
+        primary.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
 }
 
 pub struct ServicesView {
@@ -198,11 +243,11 @@ impl ServicesView {
         let mut columns = Vec::new();
         let titles = [
             ("Name", true, 0),
-            ("Beschreibung", true, 0),
-            ("Status", false, 140),
-            ("Starttyp", false, 140),
+            ("Description", true, 0),
+            ("Status", false, 132),
+            ("Start type", false, 136),
             ("PID", false, 72),
-            ("Speicher", false, 104),
+            ("Memory", false, 120),
         ];
         for (i, (title, expand, width)) in titles.iter().enumerate() {
             let factory = gtk::SignalListItemFactory::new();
@@ -217,27 +262,28 @@ impl ServicesView {
                 label.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 if numeric {
                     label.set_xalign(1.0);
-                    label.set_margin_end(if i == 5 { 18 } else { 6 });
+                    label.set_margin_end(if i == 5 { 16 } else { 8 });
                     label.add_css_class("num");
                 } else {
                     label.set_xalign(0.0);
                 }
                 if is_name {
-                    let expander = gtk::TreeExpander::new();
-                    let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    let box_ = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                     let kind = gtk::Label::new(None);
                     kind.add_css_class("unit-kind");
-                    b.append(&label);
-                    b.append(&kind);
-                    expander.set_child(Some(&b));
+                    kind.set_valign(gtk::Align::Center);
+                    box_.append(&label);
+                    box_.append(&kind);
+                    let expander = gtk::TreeExpander::new();
+                    expander.set_child(Some(&box_));
                     item.set_child(Some(&expander));
                 } else if is_status {
-                    let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    let box_ = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                     let dot = gtk::Label::new(Some("●"));
                     dot.add_css_class("status-dot");
-                    b.append(&dot);
-                    b.append(&label);
-                    item.set_child(Some(&b));
+                    box_.append(&dot);
+                    box_.append(&label);
+                    item.set_child(Some(&box_));
                 } else {
                     item.set_child(Some(&label));
                 }
@@ -331,7 +377,7 @@ impl ServicesView {
             if *expand {
                 column.set_expand(true);
             } else {
-                column.set_fixed_width(if i == 5 { 124 } else { *width });
+                column.set_fixed_width(*width);
             }
             column.set_sorter(Some(&gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)));
             view.append_column(&column);
@@ -347,15 +393,15 @@ impl ServicesView {
         view.set_overflow(gtk::Overflow::Hidden);
 
         let search = gtk::SearchEntry::new();
-        search.set_placeholder_text(Some("Dienste suchen"));
+        search.set_placeholder_text(Some("Search services"));
         search.set_hexpand(true);
 
-        let chips = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let chips = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         chips.add_css_class("chips");
-        let kind_drop = gtk::DropDown::from_strings(&["Alle Typen", "Dienste", "Sockets", "Timer"]);
+        let kind_drop =
+            gtk::DropDown::from_strings(&["All types", "Services", "Sockets", "Timers"]);
         kind_drop.add_css_class("kind-drop");
-        kind_drop.set_tooltip_text(Some("Nach Unit-Typ filtern"));
-        chips.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        kind_drop.set_tooltip_text(Some("Filter by unit type"));
         chips.append(&kind_drop);
         let mut chip_buttons = Vec::new();
         for (_, label) in FILTERS {
@@ -367,10 +413,10 @@ impl ServicesView {
 
         let start_btn = gtk::Button::with_label("Start");
         let stop_btn = gtk::Button::with_label("Stop");
-        let restart_btn = gtk::Button::with_label("Neu starten");
-        let enable_btn = gtk::Button::with_label("Aktivieren");
+        let restart_btn = gtk::Button::with_label("Restart");
+        let enable_btn = gtk::Button::with_label("Enable");
         let refresh_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
-        refresh_btn.set_tooltip_text(Some("Dienste neu laden"));
+        refresh_btn.set_tooltip_text(Some("Reload services"));
         refresh_btn.add_css_class("action");
         for b in [&start_btn, &stop_btn, &restart_btn, &enable_btn] {
             b.add_css_class("action");
@@ -384,15 +430,16 @@ impl ServicesView {
 
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         bar.add_css_class("action-bar");
-        let hint = gtk::Label::new(Some("Beispieldaten"));
+        let hint = gtk::Label::new(Some("Sample data"));
         hint.add_css_class("hint");
         hint.set_visible(false);
-        hint.set_tooltip_text(Some("Es werden Beispieldaten angezeigt."));
+        hint.set_tooltip_text(Some("Sample data is being displayed"));
         bar.append(&chips);
         bar.append(&hint);
         bar.append(&summary);
         bar.append(&start_btn);
         bar.append(&stop_btn);
+        bar.append(&restart_btn);
         bar.append(&enable_btn);
         bar.append(&refresh_btn);
 
@@ -446,17 +493,34 @@ impl ServicesView {
         }
         for (i, b) in chip_buttons.iter().enumerate() {
             let t = Rc::downgrade(&this);
-            b.connect_toggled(move |b| {
+            let flt = FILTERS[i].0;
+            b.connect_toggled(move |btn| {
                 if let Some(t) = t.upgrade() {
-                    let f = FILTERS[i].0;
-                    let mut list = t.active_filters.borrow_mut();
-                    list.retain(|x| *x != f);
-                    if b.is_active() {
-                        list.push(f);
-                    }
-                    drop(list);
-                    t.filter.changed(gtk::FilterChange::Different);
-                    t.update_summary();
+                    t.toggle_filter(flt, btn.is_active());
+                }
+            });
+        }
+
+        if let Some(sorter) = view.sorter().and_downcast::<gtk::ColumnViewSorter>() {
+            let t = Rc::downgrade(&this);
+            sorter.connect_changed(move |s, _| {
+                let Some(t) = t.upgrade() else { return };
+                let Some(col) = s.primary_sort_column() else {
+                    return;
+                };
+                if let Some((idx, _)) = t.columns.iter().find(|(_, c)| *c == col) {
+                    let desc = s.primary_sort_order() == gtk::SortType::Descending;
+                    *t.sort.borrow_mut() = Some((*idx, desc));
+                    t.rebuild();
+                }
+            });
+        }
+
+        {
+            let t = Rc::downgrade(&this);
+            this.selection.connect_selected_item_notify(move |_| {
+                if let Some(t) = t.upgrade() {
+                    t.update_buttons();
                 }
             });
         }
@@ -470,28 +534,29 @@ impl ServicesView {
                 }
             });
         }
-        if let Some(sorter) = view.sorter().and_downcast::<gtk::ColumnViewSorter>() {
-            for signal_order in [false, true] {
-                let t = Rc::downgrade(&this);
-                let s2 = sorter.clone();
-                let cb = move |_: &gtk::ColumnViewSorter| {
-                    if let Some(t) = t.upgrade() {
-                        t.read_sort(&s2);
-                    }
-                };
-                if signal_order {
-                    sorter.connect_primary_sort_order_notify(cb);
-                } else {
-                    sorter.connect_primary_sort_column_notify(cb);
+        for (btn, act) in [
+            (start_btn, Action::Start),
+            (stop_btn, Action::Stop),
+            (restart_btn, Action::Restart),
+        ] {
+            let t = Rc::downgrade(&this);
+            btn.connect_clicked(move |_| {
+                if let Some(t) = t.upgrade() {
+                    t.act(act);
                 }
-            }
+            });
         }
         {
             let t = Rc::downgrade(&this);
-            this.selection.connect_selected_item_notify(move |_| {
-                if let Some(t) = t.upgrade() {
-                    t.update_buttons();
-                }
+            enable_btn.connect_clicked(move |_| {
+                let Some(t) = t.upgrade() else { return };
+                let Some(row) = t.selected() else { return };
+                let act = match row.service().unit_file.as_str() {
+                    "enabled" | "enabled-runtime" => Action::Disable,
+                    "disabled" => Action::Enable,
+                    _ => return,
+                };
+                t.act(act);
             });
         }
         {
@@ -502,46 +567,22 @@ impl ServicesView {
                 }
             });
         }
-        {
-            let t = Rc::downgrade(&this);
-            enable_btn.connect_clicked(move |b| {
-                if let Some(t) = t.upgrade() {
-                    let action = if b.label().as_deref() == Some("Aktivieren") {
-                        Action::Enable
-                    } else {
-                        Action::Disable
-                    };
-                    t.act(action);
-                }
-            });
-        }
-        for (btn, action) in [
-            (&start_btn, Action::Start),
-            (&stop_btn, Action::Stop),
-            (&restart_btn, Action::Restart),
-        ] {
-            let t = Rc::downgrade(&this);
-            btn.connect_clicked(move |_| {
-                if let Some(t) = t.upgrade() {
-                    t.act(action);
-                }
-            });
-        }
+
         this
     }
 
-    fn read_sort(self: &Rc<Self>, sorter: &gtk::ColumnViewSorter) {
-        let Some(col) = sorter.primary_sort_column() else {
-            *self.sort.borrow_mut() = None;
-            self.rebuild();
-            return;
-        };
-        let Some((idx, _)) = self.columns.iter().find(|(_, c)| *c == col) else {
-            return;
-        };
-        let desc = sorter.primary_sort_order() == gtk::SortType::Descending;
-        *self.sort.borrow_mut() = Some((*idx, desc));
-        self.rebuild();
+    fn toggle_filter(&self, flt: ServiceFilter, active: bool) {
+        let mut f = self.active_filters.borrow_mut();
+        if active {
+            if !f.contains(&flt) {
+                f.push(flt);
+            }
+        } else {
+            f.retain(|x| *x != flt);
+        }
+        drop(f);
+        self.filter.changed(gtk::FilterChange::Different);
+        self.update_summary();
     }
 
     #[allow(dead_code)]
@@ -557,26 +598,26 @@ impl ServicesView {
     }
 
     fn update_buttons(&self) {
-        let sel = self.selected();
-        let (start, stop) = match &sel {
-            Some(r) => {
-                let d = r.service();
-                let running = d.sub == "running";
-                (!running, running)
-            }
-            None => (false, false),
+        let Some(row) = self.selected() else {
+            self.start_btn.set_sensitive(false);
+            self.stop_btn.set_sensitive(false);
+            self.restart_btn.set_sensitive(false);
+            self.enable_btn.set_sensitive(false);
+            return;
         };
-        self.start_btn.set_sensitive(start);
-        self.stop_btn.set_sensitive(stop);
-        self.restart_btn.set_sensitive(sel.is_some());
-        match &sel {
-            Some(r) => {
-                let disabled = r.service().unit_file == "disabled";
-                self.enable_btn.set_label(if disabled {
-                    "Aktivieren"
-                } else {
-                    "Deaktivieren"
-                });
+        let d = row.service();
+        let running = d.sub == "running" || d.active == "activating";
+        self.start_btn.set_sensitive(!running);
+        self.stop_btn.set_sensitive(running);
+        self.restart_btn.set_sensitive(true);
+        let toggle = match d.unit_file.as_str() {
+            "enabled" | "enabled-runtime" => Some("Disable"),
+            "disabled" => Some("Enable"),
+            _ => None,
+        };
+        match toggle {
+            Some(label) => {
+                self.enable_btn.set_label(label);
                 self.enable_btn.set_sensitive(true);
             }
             None => self.enable_btn.set_sensitive(false),
@@ -609,14 +650,14 @@ impl ServicesView {
             match res {
                 Ok(()) => {
                     let verb = match action {
-                        Action::Start => "gestartet",
-                        Action::Stop => "gestoppt",
-                        Action::Restart => "neu gestartet",
-                        Action::Enable => "aktiviert",
-                        Action::Disable => "deaktiviert",
+                        Action::Start => "started",
+                        Action::Stop => "stopped",
+                        Action::Restart => "restarted",
+                        Action::Enable => "enabled",
+                        Action::Disable => "disabled",
                     };
                     (t.toast)(format!("{} {verb}", d.name));
-                    // systemd braucht einen Moment, bis der neue Zustand sichtbar ist.
+                    // Give systemd a moment to publish the updated state.
                     glib::timeout_future(Duration::from_secs(1)).await;
                     t.reload();
                 }
@@ -625,7 +666,7 @@ impl ServicesView {
         });
     }
 
-    /// Lädt die Dienste im Hintergrund (blockierende D-Bus-Aufrufe).
+    /// Loads services on a background thread (blocking D-Bus calls).
     pub fn reload(self: &Rc<Self>) {
         let t = Rc::downgrade(self);
         self.refresh_btn.set_sensitive(false);
@@ -637,22 +678,22 @@ impl ServicesView {
             t.refresh_btn.set_sensitive(true);
             match lists.system {
                 Ok(list) => *t.system.borrow_mut() = list,
-                Err(e) => (t.toast)(format!("Systemdienste: {}", describe(&e))),
+                Err(e) => (t.toast)(format!("System services: {}", describe(&e))),
             }
             match lists.user {
                 Ok(list) => *t.user.borrow_mut() = list,
-                Err(e) => (t.toast)(format!("Benutzerdienste: {}", describe(&e))),
+                Err(e) => (t.toast)(format!("User services: {}", describe(&e))),
             }
             t.hint.set_visible(lists.mock);
             if lists.dbus_fallback {
-                t.hint.set_label("D-Bus nicht erreichbar – Beispieldaten");
+                t.hint.set_label("D-Bus unavailable — sample data");
                 t.hint.set_tooltip_text(Some(
-                    "Die Dienste konnten nicht geladen werden. Bitte später neu laden.",
+                    "Could not reach systemd over D-Bus; click reload to retry",
                 ));
             } else {
-                t.hint.set_label("Beispieldaten");
+                t.hint.set_label("Sample data");
                 t.hint
-                    .set_tooltip_text(Some("Es werden Beispieldaten angezeigt."));
+                    .set_tooltip_text(Some("Sample data is being displayed"));
             }
             t.rebuild();
         });
@@ -671,8 +712,8 @@ impl ServicesView {
         let mut registry = self.registry.borrow_mut();
         let mut sections = Vec::new();
         for (key, title, list, is_system) in [
-            ("section:system", "Systemdienste", &system, true),
-            ("section:user", "Benutzerdienste", &user, false),
+            ("section:system", "System services", &system, true),
+            ("section:user", "User services", &user, false),
         ] {
             let section = registry
                 .entry(key.to_owned())
@@ -681,25 +722,7 @@ impl ServicesView {
             section.set_c0(format!("{title} ({})", list.len()));
             let child_store = section.ensure_children();
             let mut items: Vec<&ServiceInfo> = list.iter().collect();
-            items.sort_by(|a, b| {
-                let o = match sort {
-                    Some((1, _)) => a
-                        .description
-                        .to_lowercase()
-                        .cmp(&b.description.to_lowercase()),
-                    Some((2, _)) => status_text(a).0.cmp(status_text(b).0),
-                    Some((3, _)) => a.unit_file_state.cmp(&b.unit_file_state),
-                    Some((4, _)) => a.pid.cmp(&b.pid),
-                    Some((5, _)) => a.mem_bytes.cmp(&b.mem_bytes),
-                    _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                };
-                let o = if matches!(sort, Some((_, true))) {
-                    o.reverse()
-                } else {
-                    o
-                };
-                o.then_with(|| a.name.cmp(&b.name))
-            });
+            sort_services(&mut items, sort);
             let mut desired = Vec::new();
             for s in items {
                 let k = format!("{key}/{}", s.name);
@@ -717,7 +740,6 @@ impl ServicesView {
         drop(registry);
 
         if !self.expanded_once.get() && self.tree.n_items() > 0 {
-            // Erst alle Abschnittszeilen einsammeln: Aufklappen verschiebt die Indizes.
             let sections: Vec<gtk::TreeListRow> = (0..self.tree.n_items())
                 .filter_map(|i| self.tree.row(i))
                 .filter(|r| r.depth() == 0)
@@ -746,15 +768,58 @@ impl ServicesView {
 
     fn update_summary(&self) {
         let total = self.system.borrow().len() + self.user.borrow().len();
-        let shown = self.selection.n_items().saturating_sub(2);
-        if shown as usize == total {
-            self.summary.set_label(&format!("{total} Dienste"));
+        let mut shown = 0usize;
+        for i in 0..self.selection.n_items() {
+            if let Some(r) = self.selection.item(i).and_then(|o| row_of(&o)) {
+                if r.kind() != RowKind::Section {
+                    shown += 1;
+                }
+            }
+        }
+        if shown == total {
+            self.summary.set_label(&format!("{total} services"));
         } else {
             self.summary
-                .set_label(&format!("{shown} von {total} Diensten"));
+                .set_label(&format!("{shown} of {total} services"));
         }
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: Ordering) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tm_core::UnitKind;
+
+    fn svc(name: &str, pid: Option<i32>, mem_bytes: Option<u64>) -> ServiceInfo {
+        ServiceInfo {
+            name: name.into(),
+            description: name.into(),
+            active_state: "active".into(),
+            sub_state: "running".into(),
+            unit_file_state: "enabled".into(),
+            pid,
+            mem_bytes,
+            kind: UnitKind::Service,
+        }
+    }
+
+    #[test]
+    fn services_sort_keeps_missing_pid_and_memory_at_bottom() {
+        let a = svc("a.service", None, None);
+        let b = svc("b.service", Some(200), Some(1024));
+        let c = svc("c.service", Some(50), Some(4096));
+        let mut items = vec![&a, &b, &c];
+
+        sort_services(&mut items, Some((4, false)));
+        let asc: Vec<_> = items.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(asc, vec!["c.service", "b.service", "a.service"]);
+
+        sort_services(&mut items, Some((4, true)));
+        let desc: Vec<_> = items.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(desc, vec!["b.service", "c.service", "a.service"]);
+
+        sort_services(&mut items, Some((5, false)));
+        let mem_asc: Vec<_> = items.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(mem_asc, vec!["b.service", "c.service", "a.service"]);
+    }
+}

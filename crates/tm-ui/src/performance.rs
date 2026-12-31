@@ -1,4 +1,4 @@
-//! Leistungsansicht: Geräteseitenleiste mit Sparklines und Detailansicht.
+//! Performance view: device sidebar with sparklines and detail panel.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -7,7 +7,8 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use tm_core::Snapshot;
 
-use crate::devices::{self, Detail, Device};
+use crate::devices::{self, Detail, Device, EngineRow};
+use crate::format;
 use crate::graph::{self, GraphSpec, Rgb, Scale, SharedSpec};
 use crate::history::HistoryStore;
 
@@ -58,6 +59,7 @@ impl GraphView {
 
     fn update(&self, g: &devices::Graph) {
         self.title.set_label(&g.title);
+        self.title.set_tooltip_text(g.tooltip.as_deref());
         while let Some(child) = self.legend.first_child() {
             self.legend.remove(&child);
         }
@@ -83,9 +85,9 @@ impl GraphView {
             spec.y_label = g.y_label;
         }
         self.area.set_tooltip_text(if all_missing {
-            Some("Keine Daten verfügbar")
+            Some("No data available")
         } else {
-            None
+            g.tooltip.as_deref()
         });
         self.area.queue_draw();
     }
@@ -110,12 +112,16 @@ pub struct PerformanceView {
     on_select: RefCell<Option<Box<dyn Fn(String)>>>,
     detail_title: gtk::Label,
     detail_subtitle: gtk::Label,
+    detail_headline: gtk::Label,
     main_graph: GraphView,
     secondary: gtk::Box,
     secondary_views: RefCell<Vec<GraphView>>,
     cores_box: gtk::Box,
     cores_section: gtk::Box,
     core_specs: RefCell<Vec<(SharedSpec, gtk::DrawingArea)>>,
+    engines_section: gtk::Box,
+    engines_box: gtk::Box,
+    engine_rows: RefCell<Vec<(gtk::Label, gtk::ProgressBar, gtk::Label)>>,
     facts: gtk::Box,
     fact_rows: RefCell<Vec<(gtk::Label, gtk::Label)>>,
     search: RefCell<String>,
@@ -136,24 +142,33 @@ impl PerformanceView {
         scroll.set_hexpand(false);
         scroll.set_vexpand(true);
         scroll.set_propagate_natural_width(false);
-        scroll.set_min_content_width(340);
-        scroll.set_size_request(340, -1);
+        scroll.set_min_content_width(336);
+        scroll.set_size_request(336, -1);
         scroll.add_css_class("sidebar-scroll");
 
         let detail = gtk::Box::new(gtk::Orientation::Vertical, 0);
         detail.add_css_class("detail");
         detail.set_hexpand(true);
 
-        let header = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 16);
         header.add_css_class("detail-header");
+        let title_col = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        title_col.set_hexpand(true);
         let detail_title = gtk::Label::new(None);
         detail_title.set_xalign(0.0);
         detail_title.add_css_class("detail-title");
         let detail_subtitle = gtk::Label::new(None);
         detail_subtitle.set_xalign(0.0);
         detail_subtitle.add_css_class("detail-subtitle");
-        header.append(&detail_title);
-        header.append(&detail_subtitle);
+        title_col.append(&detail_title);
+        title_col.append(&detail_subtitle);
+
+        let detail_headline = gtk::Label::new(None);
+        detail_headline.set_xalign(1.0);
+        detail_headline.set_valign(gtk::Align::Center);
+        detail_headline.add_css_class("detail-headline");
+        header.append(&title_col);
+        header.append(&detail_headline);
 
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 24);
         body.add_css_class("detail-body");
@@ -161,12 +176,12 @@ impl PerformanceView {
         body.set_vexpand(true);
         let graphs = gtk::Box::new(gtk::Orientation::Vertical, 20);
         graphs.set_hexpand(true);
-        let main_graph = GraphView::new(230);
+        let main_graph = GraphView::new(232);
         main_graph.area.set_vexpand(true);
         graphs.append(&main_graph.root);
 
         let cores_section = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        let cores_title = gtk::Label::new(Some("Logische Prozessoren"));
+        let cores_title = gtk::Label::new(Some("Logical processors"));
         cores_title.set_xalign(0.0);
         cores_title.add_css_class("graph-title");
         let cores_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -180,10 +195,22 @@ impl PerformanceView {
         secondary.set_homogeneous(true);
         graphs.append(&secondary);
 
+        let engines_section = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let engines_title = gtk::Label::new(Some("Engines"));
+        engines_title.set_xalign(0.0);
+        engines_title.add_css_class("graph-title");
+        let engines_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        engines_box.add_css_class("facts");
+        engines_box.set_overflow(gtk::Overflow::Hidden);
+        engines_section.append(&engines_title);
+        engines_section.append(&engines_box);
+        engines_section.set_visible(false);
+        graphs.append(&engines_section);
+
         let facts = gtk::Box::new(gtk::Orientation::Vertical, 0);
         facts.add_css_class("facts");
         facts.set_overflow(gtk::Overflow::Hidden);
-        facts.set_size_request(268, -1);
+        facts.set_size_request(264, -1);
         facts.set_hexpand(false);
         facts.set_valign(gtk::Align::Start);
 
@@ -212,12 +239,16 @@ impl PerformanceView {
             on_select: RefCell::new(None),
             detail_title,
             detail_subtitle,
+            detail_headline,
             main_graph,
             secondary,
             secondary_views: RefCell::new(Vec::new()),
             cores_box,
             cores_section,
             core_specs: RefCell::new(Vec::new()),
+            engines_section,
+            engines_box,
+            engine_rows: RefCell::new(Vec::new()),
             facts,
             fact_rows: RefCell::new(Vec::new()),
             search: RefCell::new(String::new()),
@@ -225,7 +256,6 @@ impl PerformanceView {
         })
     }
 
-    #[allow(dead_code)]
     pub fn set_on_select(&self, f: impl Fn(String) + 'static) {
         *self.on_select.borrow_mut() = Some(Box::new(f));
     }
@@ -265,7 +295,11 @@ impl PerformanceView {
         button.set_overflow(gtk::Overflow::Hidden);
         button.set_has_frame(false);
         button.set_hexpand(false);
-        button.set_tooltip_text(Some(&format!("{}\n{}", d.title, d.subtitle)));
+        button.set_tooltip_text(Some(&format!(
+            "{}
+{}",
+            d.title, d.subtitle
+        )));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let accent = gtk::Box::new(gtk::Orientation::Vertical, 0);
         accent.add_css_class("card-accent");
@@ -283,7 +317,7 @@ impl PerformanceView {
         subtitle.set_xalign(0.0);
         subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
         subtitle.set_width_chars(10);
-        subtitle.set_max_width_chars(22);
+        subtitle.set_max_width_chars(24);
         subtitle.add_css_class("card-subtitle");
         text.append(&title);
         text.append(&subtitle);
@@ -345,6 +379,11 @@ impl PerformanceView {
                 card.title.set_label(&d.title);
                 card.subtitle.set_label(&d.subtitle);
                 card.value.set_label(&d.value);
+                card.button.set_tooltip_text(Some(&format!(
+                    "{}
+{}",
+                    d.title, d.subtitle
+                )));
                 {
                     let mut s = card.spark_data.borrow_mut();
                     s.0 = d.spark.clone();
@@ -379,7 +418,7 @@ impl PerformanceView {
                 let v = gtk::Label::new(None);
                 v.set_xalign(1.0);
                 v.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                v.set_max_width_chars(16);
+                v.set_max_width_chars(18);
                 v.add_css_class("fact-value");
                 row.append(&l);
                 row.append(&v);
@@ -391,6 +430,46 @@ impl PerformanceView {
             l.set_label(&f.label);
             v.set_label(&f.value);
             v.set_tooltip_text(Some(&f.value));
+        }
+    }
+
+    fn sync_engines(&self, engines: &[EngineRow]) {
+        let mut rows = self.engine_rows.borrow_mut();
+        if rows.len() != engines.len() {
+            while let Some(child) = self.engines_box.first_child() {
+                self.engines_box.remove(&child);
+            }
+            rows.clear();
+            for (i, _) in engines.iter().enumerate() {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                row.add_css_class("fact-row");
+                if i == 0 {
+                    row.add_css_class("first");
+                }
+                let label = gtk::Label::new(None);
+                label.set_xalign(0.0);
+                label.set_size_request(104, -1);
+                label.add_css_class("fact-label");
+                let bar = gtk::ProgressBar::new();
+                bar.set_hexpand(true);
+                bar.set_valign(gtk::Align::Center);
+                bar.add_css_class("engine-bar");
+                let pct = gtk::Label::new(None);
+                pct.set_xalign(1.0);
+                pct.set_size_request(52, -1);
+                pct.add_css_class("fact-value");
+                row.append(&label);
+                row.append(&bar);
+                row.append(&pct);
+                self.engines_box.append(&row);
+                rows.push((label, bar, pct));
+            }
+        }
+        self.engines_section.set_visible(!engines.is_empty());
+        for ((label, bar, pct), e) in rows.iter().zip(engines) {
+            label.set_label(&e.label);
+            bar.set_fraction((f64::from(e.pct) / 100.0).clamp(0.0, 1.0));
+            pct.set_label(&format::percent_detail(e.pct));
         }
     }
 
@@ -435,7 +514,7 @@ impl PerformanceView {
                 label.add_css_class("core-label");
                 let spec: SharedSpec = Rc::new(RefCell::new(GraphSpec::default()));
                 let area = gtk::DrawingArea::new();
-                area.set_content_height(if cols == 8 { 64 } else { 44 });
+                area.set_content_height(if cols == 8 { 60 } else { 48 });
                 area.set_hexpand(true);
                 let s2 = spec.clone();
                 area.set_draw_func(move |_, cr, w, h| {
@@ -482,21 +561,28 @@ impl PerformanceView {
     fn show_detail(&self, d: &Detail) {
         self.detail_title.set_label(&d.title);
         self.detail_subtitle.set_label(&d.subtitle);
+        self.detail_headline.set_label(&d.headline);
         self.main_graph.update(&d.main);
         self.sync_secondary(&d.secondary);
         self.sync_cores(&d.cores);
+        self.sync_engines(&d.engines);
         self.sync_facts(&d.facts);
     }
 
-    pub fn update(self: &Rc<Self>, snapshot: &Snapshot, history: &HistoryStore) {
-        let list = devices::devices(snapshot, history);
-        self.sync_cards(&list);
+    /// Re-renders only the detail pane for the currently selected device.
+    pub fn show_selected(&self, snapshot: &Snapshot, history: &HistoryStore) {
         let sel = self.selected();
         let detail = devices::detail(snapshot, history, &sel)
             .or_else(|| devices::detail(snapshot, history, &snapshot.cpu.id));
         if let Some(d) = detail {
             self.show_detail(&d);
         }
+    }
+
+    pub fn update(self: &Rc<Self>, snapshot: &Snapshot, history: &HistoryStore) {
+        let list = devices::devices(snapshot, history);
+        self.sync_cards(&list);
+        self.show_selected(snapshot, history);
         self.built.set(true);
     }
 }

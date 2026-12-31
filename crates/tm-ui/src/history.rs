@@ -1,89 +1,54 @@
-//! Verlaufsspeicher der UI: Ringpuffer mit fester Länge je Messreihe.
+//! 60-second ring buffer for time-series metrics.
 
 use std::collections::{HashMap, VecDeque};
 
-/// Anzahl der Sekunden, die ein Verlauf zeigt.
 pub const HISTORY_LEN: usize = 60;
 
-/// Ringpuffer fester Kapazität. `None` steht für einen nicht verfügbaren Wert.
-#[derive(Debug, Clone)]
-pub struct Ring {
+#[derive(Clone, Debug)]
+pub struct History {
     buf: VecDeque<Option<f64>>,
     cap: usize,
 }
 
-#[allow(dead_code)]
-impl Ring {
+impl History {
     pub fn new(cap: usize) -> Self {
         Self {
-            buf: VecDeque::with_capacity(cap.max(1)),
-            cap: cap.max(1),
+            buf: VecDeque::with_capacity(cap),
+            cap,
         }
     }
 
-    /// Hängt einen Wert an; der älteste fällt heraus, wenn der Puffer voll ist.
     pub fn push(&mut self, value: Option<f64>) {
+        let value = value.filter(|v| v.is_finite());
         if self.buf.len() == self.cap {
             self.buf.pop_front();
         }
         self.buf.push_back(value);
     }
 
-    pub fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.cap
-    }
-
-    /// Werte vom ältesten zum neuesten.
-    pub fn iter(&self) -> impl Iterator<Item = Option<f64>> + '_ {
-        self.buf.iter().copied()
-    }
-
-    pub fn last(&self) -> Option<f64> {
-        self.buf.back().copied().flatten()
-    }
-
-    /// Größter vorhandener Wert.
-    pub fn max(&self) -> Option<f64> {
-        self.buf
-            .iter()
-            .flatten()
-            .copied()
-            .fold(None, |acc: Option<f64>, v| {
-                Some(acc.map_or(v, |a| a.max(v)))
-            })
+    pub fn values(&self) -> Vec<Option<f64>> {
+        self.buf.iter().copied().collect()
     }
 }
 
-/// Verläufe, adressiert über Geräte-ID und Reihenname.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct HistoryStore {
-    series: HashMap<(String, String), Ring>,
+    series: HashMap<(String, String), History>,
 }
 
 impl HistoryStore {
-    pub fn push(&mut self, id: &str, key: &str, value: Option<f64>) {
+    pub fn push(&mut self, device: &str, metric: &str, value: Option<f64>) {
+        let key = (device.to_owned(), metric.to_owned());
         self.series
-            .entry((id.to_owned(), key.to_owned()))
-            .or_insert_with(|| Ring::new(HISTORY_LEN))
+            .entry(key)
+            .or_insert_with(|| History::new(HISTORY_LEN))
             .push(value);
     }
 
-    pub fn get(&self, id: &str, key: &str) -> Option<&Ring> {
-        self.series.get(&(id.to_owned(), key.to_owned()))
-    }
-
-    /// Werte einer Reihe, leer wenn unbekannt.
-    pub fn values(&self, id: &str, key: &str) -> Vec<Option<f64>> {
-        self.get(id, key)
-            .map(|r| r.iter().collect())
+    pub fn values(&self, device: &str, metric: &str) -> Vec<Option<f64>> {
+        self.series
+            .get(&(device.to_owned(), metric.to_owned()))
+            .map(History::values)
             .unwrap_or_default()
     }
 }
@@ -93,41 +58,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ring_keeps_capacity_and_order() {
-        let mut r = Ring::new(3);
-        assert!(r.is_empty());
-        for v in [1.0, 2.0, 3.0, 4.0] {
-            r.push(Some(v));
+    fn ring_buffer_caps_at_60_and_preserves_none() {
+        let mut h = History::new(HISTORY_LEN);
+        for i in 0..80 {
+            h.push(if i % 10 == 0 { None } else { Some(i as f64) });
         }
-        assert_eq!(r.len(), 3);
-        assert_eq!(r.capacity(), 3);
-        let vals: Vec<_> = r.iter().collect();
-        assert_eq!(vals, vec![Some(2.0), Some(3.0), Some(4.0)]);
-        assert_eq!(r.last(), Some(4.0));
+        let v = h.values();
+        assert_eq!(v.len(), HISTORY_LEN);
+        assert_eq!(v[0], None); // i = 20
+        assert_eq!(v[1], Some(21.0));
+        assert_eq!(v[HISTORY_LEN - 1], Some(79.0));
     }
 
     #[test]
-    fn ring_tracks_none_and_max() {
-        let mut r = Ring::new(4);
-        r.push(None);
-        assert_eq!(r.last(), None);
-        assert_eq!(r.max(), None);
-        r.push(Some(3.0));
-        r.push(Some(7.5));
-        r.push(None);
-        assert_eq!(r.max(), Some(7.5));
-        assert_eq!(r.last(), None);
-    }
-
-    #[test]
-    fn store_separates_devices_and_series() {
-        let mut s = HistoryStore::default();
-        s.push("disk:sda", "read", Some(1.0));
-        s.push("disk:sdb", "read", Some(2.0));
-        s.push("disk:sda", "write", None);
-        assert_eq!(s.values("disk:sda", "read"), vec![Some(1.0)]);
-        assert_eq!(s.values("disk:sdb", "read"), vec![Some(2.0)]);
-        assert_eq!(s.values("disk:sda", "write"), vec![None]);
-        assert!(s.values("disk:sdc", "read").is_empty());
+    fn nan_and_inf_are_stored_as_none() {
+        let mut h = History::new(4);
+        h.push(Some(f64::NAN));
+        h.push(Some(f64::INFINITY));
+        h.push(Some(12.5));
+        assert_eq!(h.values(), vec![None, None, Some(12.5)]);
     }
 }

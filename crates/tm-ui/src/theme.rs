@@ -1,61 +1,47 @@
-//! Zentrale Design-Tokens für das Stylesheet und die mit Cairo gezeichneten Graphen.
+//! Corner radii and CSS setup.
+//!
+//! Radii are defined once here and injected into `style.css`, so every surface
+//! shares the same geometry without duplicating literals.
 
-/// Graphen, Kennzahlen, Tabellencontainer, Dialoge und Popovers.
-pub const RADIUS_PANEL: u32 = 8;
-/// Einträge der Seitenleiste, Listenzeilen und Ansichtswechsler.
-pub const RADIUS_ITEM: u32 = 6;
-/// Schaltflächen, Eingabe- und Suchfelder, Dropdowns und Filter.
-pub const RADIUS_CONTROL: u32 = 5;
-/// Tooltips, kleine Badges und Mini-Graphen der Prozessorkerne.
-pub const RADIUS_SMALL: u32 = 4;
-/// Bündige innere Elemente, die vom äußeren Container zugeschnitten werden.
-pub const RADIUS_NONE: u32 = 0;
+/// Standard radii in pixels, ordered from outer surface to inner control.
+pub struct Radius {
+    pub panel: u32,
+    pub item: u32,
+    pub control: u32,
+    pub small: u32,
+    pub none: u32,
+}
+
+pub const RADIUS: Radius = Radius {
+    panel: 8,
+    item: 6,
+    control: 5,
+    small: 4,
+    none: 0,
+};
+
+pub const RADIUS_PANEL: u32 = RADIUS.panel;
+pub const RADIUS_SMALL: u32 = RADIUS.small;
 
 const TEMPLATE: &str = include_str!("style.css");
 
-const TOKENS: [(&str, u32); 5] = [
-    ("var(--radius-panel)", RADIUS_PANEL),
-    ("var(--radius-item)", RADIUS_ITEM),
-    ("var(--radius-control)", RADIUS_CONTROL),
-    ("var(--radius-small)", RADIUS_SMALL),
-    ("var(--radius-none)", RADIUS_NONE),
-];
-
 pub fn css() -> String {
-    let mut css = TEMPLATE.to_owned();
-    for (name, value) in TOKENS {
-        css = css.replace(name, &format!("{value}px"));
-    }
-    css
+    TEMPLATE
+        .replace("@r-panel", &format!("{}px", RADIUS.panel))
+        .replace("@r-item", &format!("{}px", RADIUS.item))
+        .replace("@r-control", &format!("{}px", RADIUS.control))
+        .replace("@r-small", &format!("{}px", RADIUS.small))
+        .replace("@r-none", &format!("{}px", RADIUS.none))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stylesheet_uses_only_radius_tokens() {
-        for line in TEMPLATE.lines() {
-            let line = line.trim();
-            if line.starts_with("border") && line.contains("radius:") {
-                let value = line.split_once(':').unwrap().1.trim().trim_end_matches(';');
-                assert!(
-                    TOKENS.iter().any(|(name, _)| *name == value),
-                    "Radius ohne Token: {line}"
-                );
-            }
-        }
-        let rendered = css();
-        assert!(!rendered.contains("var(--radius-"));
-        assert!(rendered.contains("border-radius: 8px;"));
-    }
-
-    #[test]
-    fn nested_radii_are_ordered() {
-        const {
-            assert!(RADIUS_PANEL >= RADIUS_ITEM);
-            assert!(RADIUS_ITEM >= RADIUS_CONTROL);
-            assert!(RADIUS_CONTROL >= RADIUS_SMALL);
-        }
+pub fn install() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(&css());
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
     }
 }

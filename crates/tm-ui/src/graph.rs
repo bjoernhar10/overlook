@@ -1,4 +1,4 @@
-//! Verlaufsgraphen und Sparklines, gezeichnet mit Cairo.
+//! 60-second history graphs and sparklines drawn with Cairo.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -18,7 +18,7 @@ pub const fn rgb(hex: u32) -> Rgb {
     )
 }
 
-// Catppuccin Mocha
+// Catppuccin Mocha instrument palette
 pub const BLUE: Rgb = rgb(0x89b4fa);
 pub const MAUVE: Rgb = rgb(0xcba6f7);
 pub const PEACH: Rgb = rgb(0xfab387);
@@ -34,10 +34,12 @@ const PANEL: Rgb = rgb(0x181825);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scale {
-    /// Feste Obergrenze, z. B. 100 %.
+    /// Fixed upper bound, e.g. 100%.
     Fixed(f64),
-    /// Obergrenze richtet sich nach dem Maximum, mindestens `floor`.
+    /// Decimal auto-scale based on data maximum, at least `floor`.
     Auto { floor: f64 },
+    /// Binary (IEC) auto-scale for byte quantities such as VRAM without total.
+    AutoBinary { floor: f64 },
 }
 
 #[derive(Clone)]
@@ -68,7 +70,7 @@ impl Default for GraphSpec {
 
 pub type SharedSpec = Rc<RefCell<GraphSpec>>;
 
-/// Zeichenfläche für einen Verlaufsgraphen.
+/// DrawingArea for a full history graph.
 pub fn graph_area(spec: SharedSpec, height: i32) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
     area.set_content_height(height);
@@ -79,7 +81,7 @@ pub fn graph_area(spec: SharedSpec, height: i32) -> gtk::DrawingArea {
     area
 }
 
-/// Kleiner Verlauf ohne Achsen für die Seitenleiste.
+/// Compact axis-free sparkline for the device sidebar.
 #[allow(clippy::type_complexity)]
 pub fn sparkline(values: Rc<RefCell<(Vec<Option<f64>>, Rgb, Scale)>>) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
@@ -93,7 +95,7 @@ pub fn sparkline(values: Rc<RefCell<(Vec<Option<f64>>, Rgb, Scale)>>) -> gtk::Dr
 }
 
 fn nice_ceil(v: f64) -> f64 {
-    if v <= 0.0 {
+    if !v.is_finite() || v <= 0.0 {
         return 1.0;
     }
     let exp = v.log10().floor();
@@ -115,6 +117,41 @@ fn nice_ceil(v: f64) -> f64 {
     nice * base
 }
 
+fn nice_ceil_binary(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        return 1024.0;
+    }
+    let mut unit = 1024.0;
+    while v > unit * 1024.0 {
+        unit *= 1024.0;
+    }
+    let n = v / unit;
+    let nice = if n <= 1.0 {
+        1.0
+    } else if n <= 2.0 {
+        2.0
+    } else if n <= 4.0 {
+        4.0
+    } else if n <= 8.0 {
+        8.0
+    } else if n <= 16.0 {
+        16.0
+    } else if n <= 32.0 {
+        32.0
+    } else if n <= 64.0 {
+        64.0
+    } else if n <= 128.0 {
+        128.0
+    } else if n <= 256.0 {
+        256.0
+    } else if n <= 512.0 {
+        512.0
+    } else {
+        1024.0
+    };
+    nice * unit
+}
+
 fn upper_bound(series: &[Series], scale: Scale) -> f64 {
     match scale {
         Scale::Fixed(m) => m,
@@ -124,6 +161,13 @@ fn upper_bound(series: &[Series], scale: Scale) -> f64 {
                 .flat_map(|s| s.values.iter().flatten().copied())
                 .fold(0.0_f64, f64::max);
             nice_ceil((max * 1.1).max(floor))
+        }
+        Scale::AutoBinary { floor } => {
+            let max = series
+                .iter()
+                .flat_map(|s| s.values.iter().flatten().copied())
+                .fold(0.0_f64, f64::max);
+            nice_ceil_binary((max * 1.1).max(floor))
         }
     }
 }
@@ -138,22 +182,13 @@ fn rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     cr.close_path();
 }
 
-/// x-Position eines Samples; das neueste Sample liegt rechts.
+/// X-position of a sample; the newest sample sits on the right edge.
 fn x_of(index_from_end: usize, left: f64, width: f64) -> f64 {
     let steps = (HISTORY_LEN - 1) as f64;
     left + width - (index_from_end as f64) * width / steps
 }
 
-fn trace(
-    cr: &Context,
-    values: &[Option<f64>],
-    left: f64,
-    top: f64,
-    w: f64,
-    h: f64,
-    max: f64,
-) -> Vec<(usize, usize)> {
-    // Liefert zusammenhängende Abschnitte (Start, Ende exklusiv) vorhandener Werte.
+fn trace(values: &[Option<f64>]) -> Vec<(usize, usize)> {
     let n = values.len();
     let mut segments = Vec::new();
     let mut start: Option<usize> = None;
@@ -170,7 +205,6 @@ fn trace(
     if let Some(s) = start {
         segments.push((s, n));
     }
-    let _ = (cr, left, top, w, h, max);
     segments
 }
 
@@ -206,26 +240,33 @@ fn draw_series(
     max: f64,
     fill_alpha: f64,
     line: f64,
+    end_dot: bool,
 ) {
     let n = s.values.len();
     if n == 0 {
         return;
     }
-    for (a, b) in trace(cr, &s.values, left, top, w, h, max) {
+    let mut last_pt = None;
+    for (a, b) in trace(&s.values) {
         let pts: Vec<(f64, f64)> = (a..b)
             .map(|i| {
                 let v = s.values[i].unwrap_or(0.0);
                 point(n, i, v, left, top, w, h, max)
             })
             .collect();
+        if let Some(&p) = pts.last() {
+            if b == n {
+                last_pt = Some(p);
+            }
+        }
         if pts.len() == 1 {
             let (x, y) = pts[0];
             cr.set_source_rgb(s.color.0, s.color.1, s.color.2);
-            cr.arc(x, y, line, 0.0, std::f64::consts::TAU);
+            cr.arc(x, y, line * 1.4, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
             continue;
         }
-        if s.fill {
+        if s.fill && fill_alpha > 0.0 {
             cr.move_to(pts[0].0, top + h);
             for (x, y) in &pts {
                 cr.line_to(*x, *y);
@@ -242,7 +283,15 @@ fn draw_series(
         cr.set_source_rgb(s.color.0, s.color.1, s.color.2);
         cr.set_line_width(line);
         cr.set_line_join(gtk::cairo::LineJoin::Round);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
         let _ = cr.stroke();
+    }
+    if end_dot {
+        if let Some((x, y)) = last_pt {
+            cr.set_source_rgb(s.color.0, s.color.1, s.color.2);
+            cr.arc((x - 1.5).max(left), y, 2.5, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+        }
     }
 }
 
@@ -257,9 +306,9 @@ fn text(cr: &Context, s: &str, x: f64, y: f64, right_align: bool) {
 }
 
 pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
-    let left = 60.0;
-    let right = 8.0;
-    let top = 8.0;
+    let left = 72.0;
+    let right = 4.0;
+    let top = 4.0;
     let bottom = 22.0;
     let pw = (w - left - right).max(10.0);
     let ph = (h - top - bottom).max(10.0);
@@ -271,9 +320,9 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
 
     let max = upper_bound(&spec.series, spec.scale);
 
-    // Raster: vier horizontale, sechs vertikale Linien.
+    // Subtle instrument grid: 4 horizontal intervals, 6 vertical intervals (10 s each).
     cr.set_line_width(1.0);
-    cr.set_source_rgb(GRID.0, GRID.1, GRID.2);
+    cr.set_source_rgba(0.804, 0.839, 0.957, 0.07);
     for i in 1..4 {
         let y = (top + ph * f64::from(i) / 4.0).round() + 0.5;
         cr.move_to(left, y);
@@ -292,18 +341,18 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
         .all(|s| s.values.iter().all(Option::is_none))
     {
         cr.select_font_face("Inter", FontSlant::Normal, FontWeight::Normal);
-        cr.set_font_size(13.0);
+        cr.set_font_size(12.0);
         let label = crate::format::NA;
         let tw = cr.text_extents(label).map(|e| e.width()).unwrap_or(0.0);
         cr.set_source_rgb(PANEL.0, PANEL.1, PANEL.2);
         cr.rectangle(
             left + pw / 2.0 - tw / 2.0 - 8.0,
-            top + ph / 2.0 - 12.0,
+            top + ph / 2.0 - 11.0,
             tw + 16.0,
-            24.0,
+            22.0,
         );
         let _ = cr.fill();
-        cr.set_source_rgb(0.651, 0.678, 0.784);
+        cr.set_source_rgb(AXIS_TEXT.0, AXIS_TEXT.1, AXIS_TEXT.2);
         cr.move_to(left + pw / 2.0 - tw / 2.0, top + ph / 2.0 + 4.0);
         let _ = cr.show_text(label);
     }
@@ -317,13 +366,14 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
             pw,
             ph,
             max,
-            if s.fill { 0.14 } else { 0.0 },
-            1.25,
+            if s.fill { 0.13 } else { 0.0 },
+            1.5,
+            true,
         );
     }
     cr.reset_clip();
 
-    // Rahmen
+    // Hairline border matching panel radius token.
     rounded_rect(
         cr,
         left + 0.5,
@@ -336,26 +386,26 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
     cr.set_line_width(1.0);
     let _ = cr.stroke();
 
-    // Achsenbeschriftung
+    // Axis labels
     cr.set_source_rgb(AXIS_TEXT.0, AXIS_TEXT.1, AXIS_TEXT.2);
     for i in 0..=4 {
         let frac = f64::from(i) / 4.0;
         let value = max * (1.0 - frac);
         let y = top + ph * frac;
-        let y = (y + 4.0).clamp(top + 9.0, top + ph + 3.0);
+        let y = (y + 4.0).clamp(top + 10.0, top + ph + 3.0);
         text(cr, &(spec.y_label)(value), left - 8.0, y, true);
     }
     let base = top + ph + 16.0;
-    text(cr, "vor 60 s", left, base, false);
-    let mid = "vor 30 s";
+    text(cr, "60s ago", left, base, false);
+    let mid = "30s ago";
     cr.select_font_face("Inter", FontSlant::Normal, FontWeight::Normal);
     cr.set_font_size(11.0);
     let mw = cr.text_extents(mid).map(|e| e.width()).unwrap_or(0.0);
     text(cr, mid, left + pw / 2.0 - mw / 2.0, base, false);
-    text(cr, "jetzt", left + pw, base, true);
+    text(cr, "Now", left + pw, base, true);
 }
 
-/// Schneidet die Mini-Graphen der Prozessorkerne auf ihre abgerundeten Ecken zu.
+/// Clips per-core mini graphs to their small rounded corners.
 pub fn clip_core(cr: &Context, w: f64, h: f64) {
     let radius = f64::from(crate::theme::RADIUS_SMALL)
         .min(w / 2.0)
@@ -374,7 +424,18 @@ pub fn draw_spark(cr: &Context, w: f64, h: f64, values: &[Option<f64>], color: R
     }];
     let max = upper_bound(&series, scale);
     let pad = 2.0;
-    draw_series(cr, &series[0], 0.0, pad, w, h - pad * 2.0, max, 0.18, 1.25);
+    draw_series(
+        cr,
+        &series[0],
+        0.0,
+        pad,
+        w,
+        h - pad * 2.0,
+        max,
+        0.16,
+        1.25,
+        false,
+    );
 }
 
 #[cfg(test)]
@@ -393,14 +454,26 @@ mod tests {
     }
 
     #[test]
-    fn auto_scale_respects_floor() {
+    fn auto_scale_respects_floor_and_binary_steps() {
         let s = vec![Series {
             label: String::new(),
             color: BLUE,
             values: vec![Some(10.0), None],
             fill: true,
         }];
-        assert_eq!(upper_bound(&s, Scale::Auto { floor: 1024.0 }), 1500.0);
+        assert_eq!(upper_bound(&s, Scale::Auto { floor: 1000.0 }), 1000.0);
         assert_eq!(upper_bound(&s, Scale::Fixed(100.0)), 100.0);
+
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let vram = vec![Series {
+            label: String::new(),
+            color: MAUVE,
+            values: vec![Some(10.3 * gib)],
+            fill: true,
+        }];
+        assert_eq!(
+            upper_bound(&vram, Scale::AutoBinary { floor: gib }),
+            16.0 * gib
+        );
     }
 }

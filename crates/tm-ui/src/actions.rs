@@ -1,14 +1,14 @@
-//! Adapter zwischen UI und Prozess-/Dienstaktionen des Backends.
+//! Adapter between UI and backend process/service actions.
 //!
-//! Alle Aufrufe laufen über `gio::spawn_blocking`, weil privilegierte Aktionen
-//! auf den polkit-Dialog warten und damit blockieren.
+//! All calls run on `gio::spawn_blocking` because privileged actions wait on
+//! polkit dialogs and D-Bus calls can block.
 
 use gtk::gio;
 pub use tm_core::KillSignal;
 use tm_core::{procs, services, ActionError, ServiceScope};
 
-/// Einzige Stelle, die privilegierte Prozessaktionen aufruft.
-/// SIGTERM für "Beenden", SIGKILL für "Beenden erzwingen".
+/// Single entry point for privileged process signals.
+/// SIGTERM for "End", SIGKILL for "Force end".
 pub fn privileged(pid: i32, signal: KillSignal) -> Result<(), ActionError> {
     procs::signal_privileged(pid, signal)
 }
@@ -18,7 +18,7 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, ActionError> {
     gio::spawn_blocking(f)
         .await
-        .map_err(|_| ActionError::Other("Aktion wurde abgebrochen".into()))
+        .map_err(|_| ActionError::Other("Action was canceled".into()))
 }
 
 pub async fn terminate(pid: i32) -> Result<(), ActionError> {
@@ -31,6 +31,18 @@ pub async fn kill(pid: i32) -> Result<(), ActionError> {
 
 pub async fn privileged_async(pid: i32, signal: KillSignal) -> Result<(), ActionError> {
     blocking(move || privileged(pid, signal)).await?
+}
+
+pub async fn enable_privileged_reads() -> Result<(), ActionError> {
+    blocking(procs::enable_privileged_reads).await?
+}
+
+pub fn disable_privileged_reads() {
+    procs::disable_privileged_reads();
+}
+
+pub fn privileged_reads_enabled() -> bool {
+    procs::privileged_reads_enabled()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +69,7 @@ pub async fn service(
     .await?
 }
 
-/// Anzeigename und Icon einer App aus der .desktop-Datei, sonst der Prozessname.
+/// Display name and icon of an app from its .desktop file, falling back to the process name.
 pub fn app_display(app_id: &str, fallback: &str) -> (String, Option<String>) {
     match tm_core::apps::resolve(app_id) {
         Some(meta) => (meta.name, meta.icon),
@@ -65,13 +77,13 @@ pub fn app_display(app_id: &str, fallback: &str) -> (String, Option<String>) {
     }
 }
 
-/// Ergebnis eines Dienstlisten-Abrufs.
+/// Result of fetching system and user service lists.
 pub struct ServiceLists {
     pub system: Result<Vec<tm_core::ServiceInfo>, ActionError>,
     pub user: Result<Vec<tm_core::ServiceInfo>, ActionError>,
-    /// true, wenn Beispieldaten verwendet werden.
+    /// True when sample data is displayed.
     pub mock: bool,
-    /// true, wenn D-Bus nicht erreichbar ist und deshalb Beispieldaten kommen.
+    /// True when D-Bus could not be reached and sample data was used as fallback.
     pub dbus_fallback: bool,
 }
 
@@ -80,17 +92,17 @@ fn mock_forced() -> bool {
 }
 
 fn dbus_missing(r: &Result<Vec<tm_core::ServiceInfo>, ActionError>) -> bool {
-    matches!(r, Err(ActionError::Other(s)) if s.contains("D-Bus nicht erreichbar"))
+    matches!(r, Err(ActionError::BusUnavailable(_)))
 }
 
-/// Lädt System- und Benutzerdienste im Hintergrund.
-/// Mit TM_MOCK=1 oder wenn D-Bus nicht erreichbar ist, kommen Beispieldaten.
 const KINDS: &[tm_core::UnitKind] = &[
     tm_core::UnitKind::Service,
     tm_core::UnitKind::Socket,
     tm_core::UnitKind::Timer,
 ];
 
+/// Loads system and user units on a worker thread.
+/// Uses sample data when `TM_MOCK=1` or when D-Bus is unreachable.
 pub async fn service_lists() -> ServiceLists {
     let loaded = blocking(|| {
         let mock = mock_forced();
@@ -146,7 +158,22 @@ pub async fn service_lists() -> ServiceLists {
     lists
 }
 
-/// true, wenn Beispieldaten für die Leistungs- und Prozessansicht gewünscht sind.
+/// True when sample data should be used for Performance and Processes.
 pub fn use_mock_sampler() -> bool {
     mock_forced()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bus_unavailable_variant_triggers_fallback() {
+        let err: Result<Vec<tm_core::ServiceInfo>, ActionError> =
+            Err(ActionError::BusUnavailable("no bus".into()));
+        assert!(dbus_missing(&err));
+        let denied: Result<Vec<tm_core::ServiceInfo>, ActionError> =
+            Err(ActionError::PermissionDenied);
+        assert!(!dbus_missing(&denied));
+    }
 }

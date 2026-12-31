@@ -1,6 +1,6 @@
-//! Apps/Prozesse: Baum aus App-Gruppen und Prozessbaum mit Sortierung und Suche.
+//! Processes & Apps view: grouped applications and process tree with sorting and search.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -11,11 +11,10 @@ use gtk::prelude::*;
 use tm_core::{ActionError, ProcInfo};
 
 use crate::actions::{self, KillSignal};
-
 use crate::format;
 use crate::row::{reconcile, ProcData, Row, RowKind};
 
-/// Ein Knoten im gewünschten Baum.
+/// Desired node in the process tree.
 #[derive(Clone, Debug)]
 struct Node {
     key: String,
@@ -24,23 +23,28 @@ struct Node {
     children: Vec<Node>,
 }
 
-fn sum(procs: &[&ProcInfo]) -> (f64, u64, u64, u64, Option<f64>, Option<u64>) {
-    let mut cpu = 0.0;
+#[allow(clippy::type_complexity)]
+fn sum(procs: &[&ProcInfo]) -> (Option<f64>, u64, u64, Option<u64>, Option<f64>, Option<u64>) {
+    let mut cpu: Option<f64> = None;
     let mut mem = 0;
     let mut swap = 0;
-    let mut disk = 0;
+    let mut disk: Option<u64> = None;
     let mut gpu: Option<f64> = None;
     let mut gpu_mem: Option<u64> = None;
     for p in procs {
-        cpu += f64::from(p.cpu_pct);
+        if let Some(c) = p.cpu_pct.filter(|v| v.is_finite()) {
+            cpu = Some(cpu.unwrap_or(0.0) + f64::from(c));
+        }
         mem += p.mem_bytes;
         swap += p.swap_bytes;
-        disk += p.disk_bps;
-        if let Some(g) = p.gpu_pct {
+        if let Some(d) = p.disk_bps {
+            disk = Some(disk.unwrap_or(0).saturating_add(d));
+        }
+        if let Some(g) = p.gpu_pct.filter(|v| v.is_finite()) {
             gpu = Some(gpu.unwrap_or(0.0) + f64::from(g));
         }
         if let Some(m) = p.gpu_mem_bytes {
-            gpu_mem = Some(gpu_mem.unwrap_or(0) + m);
+            gpu_mem = Some(gpu_mem.unwrap_or(0).saturating_add(m));
         }
     }
     (cpu, mem, swap, disk, gpu, gpu_mem)
@@ -54,11 +58,11 @@ fn leaf(prefix: &str, p: &ProcInfo, children: Vec<Node>) -> Node {
             name: p.name.clone(),
             pid: Some(p.pid),
             pids: vec![p.pid],
-            cpu: f64::from(p.cpu_pct),
+            cpu: p.cpu_pct.filter(|v| v.is_finite()).map(f64::from),
             mem: p.mem_bytes,
             swap: p.swap_bytes,
             disk: p.disk_bps,
-            gpu: p.gpu_pct.map(f64::from),
+            gpu: p.gpu_pct.filter(|v| v.is_finite()).map(f64::from),
             gpu_mem: p.gpu_mem_bytes,
             count: 1,
         },
@@ -66,7 +70,7 @@ fn leaf(prefix: &str, p: &ProcInfo, children: Vec<Node>) -> Node {
     }
 }
 
-/// Baut den Prozessbaum innerhalb einer Menge von Prozessen.
+/// Builds a parent/child subtree within a set of processes.
 fn subtree(prefix: &str, members: &[&ProcInfo], pid: i32, seen: &mut HashSet<i32>) -> Vec<Node> {
     let mut out = Vec::new();
     for p in members.iter().filter(|p| p.ppid == pid) {
@@ -82,7 +86,7 @@ fn subtree(prefix: &str, members: &[&ProcInfo], pid: i32, seen: &mut HashSet<i32
 fn build_tree(processes: &[ProcInfo]) -> Vec<Node> {
     let pids: HashSet<i32> = processes.iter().map(|p| p.pid).collect();
 
-    // Apps: nach app_id gruppiert.
+    // Apps: grouped by app_id.
     let mut groups: Vec<(String, Vec<&ProcInfo>)> = Vec::new();
     for p in processes.iter().filter(|p| p.app_id.is_some()) {
         let id = p.app_id.clone().unwrap_or_default();
@@ -142,7 +146,7 @@ fn build_tree(processes: &[ProcInfo]) -> Vec<Node> {
         });
     }
 
-    // Prozesse: Baum über ppid für alle Prozesse.
+    // Processes: full tree by ppid.
     let all: Vec<&ProcInfo> = processes.iter().collect();
     let mut seen = HashSet::new();
     let mut tree = Vec::new();
@@ -178,7 +182,7 @@ fn build_tree(processes: &[ProcInfo]) -> Vec<Node> {
             key: "section:procs".into(),
             kind: RowKind::Section,
             data: ProcData {
-                name: "Prozesse".into(),
+                name: "Processes".into(),
                 count: processes.len(),
                 ..Default::default()
             },
@@ -208,20 +212,22 @@ fn cell_strings(kind: RowKind, d: &ProcData) -> [String; 8] {
     [
         name,
         d.pid.map(|p| p.to_string()).unwrap_or_else(|| "–".into()),
-        format::percent(d.cpu as f32),
+        d.cpu
+            .map(|c| format::percent_whole(c as f32))
+            .unwrap_or_else(|| "–".into()),
         format::bytes(d.mem),
         if d.swap == 0 {
             "–".into()
         } else {
             format::bytes(d.swap)
         },
-        if d.disk == 0 {
-            "–".into()
-        } else {
-            format::rate(d.disk)
+        match d.disk {
+            None => "–".into(),
+            Some(0) => "0 B/s".into(),
+            Some(v) => format::disk_rate(v),
         },
         d.gpu
-            .map(|g| format::percent(g as f32))
+            .map(|g| format::percent_whole(g as f32))
             .unwrap_or_else(|| format::NA.into()),
         d.gpu_mem
             .map(format::bytes)
@@ -247,44 +253,68 @@ pub enum SortCol {
     GpuMem,
 }
 
-fn cmp_opt<T: PartialOrd>(a: Option<T>, b: Option<T>) -> Ordering {
+/// Direction-aware option comparison that always places `None` (N/A / –) last.
+pub fn cmp_opt_dir<T: PartialOrd>(a: Option<T>, b: Option<T>, desc: bool) -> Ordering {
     match (a, b) {
-        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-        (Some(_), None) => Ordering::Greater,
-        (None, Some(_)) => Ordering::Less,
+        (Some(x), Some(y)) => {
+            let ord = x.partial_cmp(&y).unwrap_or(Ordering::Equal);
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
     }
 }
 
-fn compare(a: &ProcData, b: &ProcData, col: SortCol) -> Ordering {
-    let ord = match col {
-        SortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        SortCol::Pid => cmp_opt(a.pid, b.pid),
-        SortCol::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(Ordering::Equal),
-        SortCol::Mem => a.mem.cmp(&b.mem),
-        SortCol::Swap => a.swap.cmp(&b.swap),
-        SortCol::Disk => a.disk.cmp(&b.disk),
-        SortCol::Gpu => cmp_opt(a.gpu, b.gpu),
-        SortCol::GpuMem => cmp_opt(a.gpu_mem, b.gpu_mem),
+fn compare(a: &ProcData, b: &ProcData, col: SortCol, desc: bool) -> Ordering {
+    let primary = match col {
+        SortCol::Name => {
+            let o = a.name.to_lowercase().cmp(&b.name.to_lowercase());
+            if desc {
+                o.reverse()
+            } else {
+                o
+            }
+        }
+        SortCol::Pid => cmp_opt_dir(a.pid, b.pid, desc),
+        SortCol::Cpu => cmp_opt_dir(a.cpu, b.cpu, desc),
+        SortCol::Mem => {
+            let o = a.mem.cmp(&b.mem);
+            if desc {
+                o.reverse()
+            } else {
+                o
+            }
+        }
+        SortCol::Swap => {
+            let o = a.swap.cmp(&b.swap);
+            if desc {
+                o.reverse()
+            } else {
+                o
+            }
+        }
+        SortCol::Disk => cmp_opt_dir(a.disk, b.disk, desc),
+        SortCol::Gpu => cmp_opt_dir(a.gpu, b.gpu, desc),
+        SortCol::GpuMem => cmp_opt_dir(a.gpu_mem, b.gpu_mem, desc),
     };
-    ord.then_with(|| a.name.cmp(&b.name))
+    primary
+        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        .then_with(|| a.pid.cmp(&b.pid))
 }
 
 fn sort_nodes(nodes: &mut [Node], col: SortCol, desc: bool) {
-    nodes.sort_by(|a, b| {
-        let o = compare(&a.data, &b.data, col);
-        if desc {
-            o.reverse()
-        } else {
-            o
-        }
-    });
+    nodes.sort_by(|a, b| compare(&a.data, &b.data, col, desc));
     for n in nodes.iter_mut() {
         sort_nodes(&mut n.children, col, desc);
     }
 }
 
-/// Aktualisiert Zeilenobjekte in place und gleicht die Stores ab.
+/// Updates row objects in place and reconciles child stores.
 fn sync_level(store: &gio::ListStore, nodes: &[Node], registry: &mut HashMap<String, Row>) {
     let mut desired = Vec::with_capacity(nodes.len());
     for n in nodes {
@@ -326,25 +356,26 @@ enum KillMode {
 
 fn job_result(result: &str) -> &str {
     match result {
-        "failed" => "fehlgeschlagen",
-        "dependency" => "Abhängigkeit fehlgeschlagen",
-        "timeout" => "Zeitüberschreitung",
-        "canceled" => "abgebrochen",
-        "skipped" => "übersprungen",
+        "failed" => "failed",
+        "dependency" => "dependency failed",
+        "timeout" => "timed out",
+        "canceled" => "canceled",
+        "skipped" => "skipped",
         other => other,
     }
 }
 
 pub fn describe(e: &ActionError) -> String {
     match e {
-        ActionError::PermissionDenied => "Keine Berechtigung".into(),
-        ActionError::NotFound => "Nicht mehr vorhanden".into(),
-        ActionError::Unsupported => "Diese Aktion ist noch nicht verfügbar".into(),
+        ActionError::PermissionDenied => "Permission denied".into(),
+        ActionError::NotFound => "No longer running".into(),
+        ActionError::Unsupported => "This action is not available".into(),
+        ActionError::BusUnavailable(_) => "D-Bus unavailable".into(),
         ActionError::JobFailed { result } => {
-            format!("Aktion fehlgeschlagen ({})", job_result(result))
+            format!("Action failed ({})", job_result(result))
         }
         ActionError::Other(s) if s == "refused" => {
-            "Dieser Prozess kann nicht beendet werden (Systemprozess oder eigener Prozess)".into()
+            "Cannot end this process (system or own process)".into()
         }
         ActionError::Other(s) => s.clone(),
     }
@@ -366,16 +397,21 @@ pub struct AppsView {
     selection: gtk::SingleSelection,
     columns: Vec<(SortCol, gtk::ColumnViewColumn)>,
     sort: RefCell<(SortCol, bool)>,
-    query: RefCell<String>,
+    query: Rc<RefCell<String>>,
     filter: gtk::CustomFilter,
     tree: gtk::TreeListModel,
-    last: RefCell<Vec<ProcInfo>>,
+    priv_banner: gtk::Box,
+    show_all_btn: gtk::Button,
     terminate_btn: gtk::Button,
     kill_btn: gtk::Button,
     summary: gtk::Label,
     toast: Box<dyn Fn(String)>,
+    #[allow(clippy::type_complexity)]
+    on_priv_changed: RefCell<Option<Box<dyn Fn(bool)>>>,
     window: glib::WeakRef<gtk::Window>,
-    expanded_once: std::cell::Cell<bool>,
+    last: RefCell<Vec<ProcInfo>>,
+    ticks: Cell<u64>,
+    expanded_once: Cell<bool>,
 }
 
 impl AppsView {
@@ -384,17 +420,13 @@ impl AppsView {
         let tree = gtk::TreeListModel::new(root_store.clone(), false, false, |obj| {
             let row = obj.downcast_ref::<Row>()?;
             let children = row.children()?;
-            if children.n_items() == 0 {
-                None
-            } else {
-                Some(children.upcast())
-            }
+            Some(children.upcast())
         });
 
         let query = Rc::new(RefCell::new(String::new()));
-        let q2 = query.clone();
+        let q = query.clone();
         let filter = gtk::CustomFilter::new(move |obj| {
-            let needle = q2.borrow().to_lowercase();
+            let needle = q.borrow().to_lowercase();
             if needle.is_empty() {
                 return true;
             }
@@ -404,10 +436,31 @@ impl AppsView {
             let Some(row) = tlr.item().and_downcast::<Row>() else {
                 return true;
             };
-            if row.matches_text(&needle) {
+            if row.kind() == RowKind::Section {
                 return true;
             }
-            // Sichtbar, wenn ein Vorfahr (außer einem Abschnitt) selbst passt.
+            if row.c0().to_lowercase().contains(&needle) || row.c1().contains(&needle) {
+                return true;
+            }
+            fn has_match(row: &Row, needle: &str) -> bool {
+                let Some(store) = row.children() else {
+                    return false;
+                };
+                for i in 0..store.n_items() {
+                    if let Some(r) = store.item(i).and_downcast::<Row>() {
+                        if r.c0().to_lowercase().contains(needle)
+                            || r.c1().contains(needle)
+                            || has_match(&r, needle)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            if has_match(&row, &needle) {
+                return true;
+            }
             let mut parent = tlr.parent();
             while let Some(p) = parent {
                 if let Some(r) = p.item().and_downcast::<Row>() {
@@ -434,16 +487,17 @@ impl AppsView {
             (SortCol::Name, "Name", true),
             (SortCol::Pid, "PID", false),
             (SortCol::Cpu, "CPU", false),
-            (SortCol::Mem, "Arbeitsspeicher", false),
+            (SortCol::Mem, "Memory", false),
             (SortCol::Swap, "Swap", false),
-            (SortCol::Disk, "Laufwerk", false),
+            (SortCol::Disk, "Disk", false),
             (SortCol::Gpu, "GPU", false),
-            (SortCol::GpuMem, "GPU-Speicher", false),
+            (SortCol::GpuMem, "GPU memory", false),
         ];
         for (i, (col, title, expand)) in titles.iter().enumerate() {
             let factory = gtk::SignalListItemFactory::new();
             let is_name = *expand;
             let numeric = i >= 1;
+            let is_cpu = *col == SortCol::Cpu;
             factory.connect_setup(move |_, item| {
                 let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
                     return;
@@ -452,10 +506,13 @@ impl AppsView {
                 label.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 if numeric {
                     label.set_xalign(1.0);
-                    label.set_margin_end(if i == 7 { 18 } else { 6 });
+                    label.set_margin_end(if i == 7 { 16 } else { 8 });
                     label.add_css_class("num");
                 } else {
                     label.set_xalign(0.0);
+                }
+                if is_cpu {
+                    label.set_tooltip_text(Some("Share of total CPU capacity"));
                 }
                 if is_name {
                     let expander = gtk::TreeExpander::new();
@@ -532,11 +589,27 @@ impl AppsView {
                     _ => 104,
                 });
             }
-            // Sorter nur, damit der Spaltenkopf klickbar ist; sortiert wird selbst.
+            // Sorter makes column headers clickable; actual sorting runs in rebuild().
             column.set_sorter(Some(&gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)));
             view.append_column(&column);
             columns.push((*col, column));
         }
+
+        // Quiet inline hint when other users' process metrics are hidden.
+        let priv_banner = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        priv_banner.add_css_class("priv-banner");
+        let priv_label = gtk::Label::new(Some("Some values for other users' processes are hidden"));
+        priv_label.set_xalign(0.0);
+        priv_label.set_hexpand(true);
+        priv_label.add_css_class("hint");
+        let show_all_btn = gtk::Button::with_label("Show all");
+        show_all_btn.add_css_class("action");
+        show_all_btn.set_tooltip_text(Some(
+            "Request administrator permission to read other users' process metrics",
+        ));
+        priv_banner.append(&priv_label);
+        priv_banner.append(&show_all_btn);
+        priv_banner.set_visible(false);
 
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_child(Some(&view));
@@ -547,12 +620,12 @@ impl AppsView {
         view.set_overflow(gtk::Overflow::Hidden);
 
         let search = gtk::SearchEntry::new();
-        search.set_placeholder_text(Some("Apps und Prozesse suchen"));
+        search.set_placeholder_text(Some("Search apps and processes"));
         search.set_hexpand(true);
 
-        let terminate_btn = gtk::Button::with_label("Beenden");
+        let terminate_btn = gtk::Button::with_label("End");
         terminate_btn.add_css_class("action");
-        let kill_btn = gtk::Button::with_label("Beenden erzwingen");
+        let kill_btn = gtk::Button::with_label("Force end");
         kill_btn.add_css_class("action");
         kill_btn.add_css_class("danger");
         terminate_btn.set_sensitive(false);
@@ -571,6 +644,7 @@ impl AppsView {
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("page");
+        root.append(&priv_banner);
         root.append(&scroll);
         root.append(&bar);
 
@@ -582,21 +656,51 @@ impl AppsView {
             search: search.clone(),
             root_store,
             registry: RefCell::new(HashMap::new()),
-            selection,
+            selection: selection.clone(),
             columns,
             sort: RefCell::new((SortCol::Mem, true)),
-            query: (*query).clone(),
+            query,
             filter,
             tree,
-            last: RefCell::new(Vec::new()),
+            priv_banner,
+            show_all_btn: show_all_btn.clone(),
             terminate_btn: terminate_btn.clone(),
             kill_btn: kill_btn.clone(),
             summary,
             toast: Box::new(toast),
+            on_priv_changed: RefCell::new(None),
             window: wref,
-            expanded_once: std::cell::Cell::new(false),
+            last: RefCell::new(Vec::new()),
+            ticks: Cell::new(0),
+            expanded_once: Cell::new(false),
         });
 
+        // Default sort: Memory descending.
+        view.sort_by_column(Some(&this.columns[3].1), gtk::SortType::Descending);
+
+        if let Some(sorter) = view.sorter().and_downcast::<gtk::ColumnViewSorter>() {
+            let t = Rc::downgrade(&this);
+            sorter.connect_changed(move |s, _| {
+                let Some(t) = t.upgrade() else { return };
+                let Some(col) = s.primary_sort_column() else {
+                    return;
+                };
+                if let Some((kind, _)) = t.columns.iter().find(|(_, c)| *c == col) {
+                    let desc = s.primary_sort_order() == gtk::SortType::Descending;
+                    *t.sort.borrow_mut() = (*kind, desc);
+                    t.rebuild();
+                }
+            });
+        }
+
+        {
+            let t = Rc::downgrade(&this);
+            selection.connect_selected_item_notify(move |_| {
+                if let Some(t) = t.upgrade() {
+                    t.update_buttons();
+                }
+            });
+        }
         {
             let t = Rc::downgrade(&this);
             search.connect_search_changed(move |e| {
@@ -605,27 +709,11 @@ impl AppsView {
                 }
             });
         }
-        if let Some(sorter) = view.sorter().and_downcast::<gtk::ColumnViewSorter>() {
-            let t = Rc::downgrade(&this);
-            let s2 = sorter.clone();
-            sorter.connect_primary_sort_column_notify(move |_| {
-                if let Some(t) = t.upgrade() {
-                    t.read_sort(&s2);
-                }
-            });
-            let t = Rc::downgrade(&this);
-            let s2 = sorter.clone();
-            sorter.connect_primary_sort_order_notify(move |_| {
-                if let Some(t) = t.upgrade() {
-                    t.read_sort(&s2);
-                }
-            });
-        }
         {
             let t = Rc::downgrade(&this);
-            this.selection.connect_selected_item_notify(move |_| {
+            show_all_btn.connect_clicked(move |_| {
                 if let Some(t) = t.upgrade() {
-                    t.update_buttons();
+                    t.set_privileged_reads(true);
                 }
             });
         }
@@ -633,7 +721,7 @@ impl AppsView {
             let t = Rc::downgrade(&this);
             terminate_btn.connect_clicked(move |_| {
                 if let Some(t) = t.upgrade() {
-                    t.act(KillMode::Terminate);
+                    t.end_selected(KillMode::Terminate);
                 }
             });
         }
@@ -641,23 +729,60 @@ impl AppsView {
             let t = Rc::downgrade(&this);
             kill_btn.connect_clicked(move |_| {
                 if let Some(t) = t.upgrade() {
-                    t.act(KillMode::Kill);
+                    t.end_selected(KillMode::Kill);
                 }
             });
         }
+
         this
     }
 
-    fn read_sort(self: &Rc<Self>, sorter: &gtk::ColumnViewSorter) {
-        let Some(col) = sorter.primary_sort_column() else {
+    pub fn set_on_privileged_changed(&self, f: impl Fn(bool) + 'static) {
+        *self.on_priv_changed.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_privileged_reads(self: &Rc<Self>, enable: bool) {
+        if !enable {
+            actions::disable_privileged_reads();
+            self.update_priv_banner(&self.last.borrow());
+            if let Some(cb) = self.on_priv_changed.borrow().as_ref() {
+                cb(false);
+            }
             return;
-        };
-        let Some((key, _)) = self.columns.iter().find(|(_, c)| *c == col) else {
+        }
+        self.show_all_btn.set_sensitive(false);
+        let t = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let res = actions::enable_privileged_reads().await;
+            let Some(t) = t.upgrade() else {
+                return;
+            };
+            t.show_all_btn.set_sensitive(true);
+            let enabled = actions::privileged_reads_enabled();
+            match res {
+                Ok(()) => {}
+                Err(ActionError::PermissionDenied) => {
+                    (t.toast)("Administrator access was canceled".into());
+                }
+                Err(e) => (t.toast)(describe(&e)),
+            }
+            t.update_priv_banner(&t.last.borrow());
+            if let Some(cb) = t.on_priv_changed.borrow().as_ref() {
+                cb(enabled);
+            };
+        });
+    }
+
+    fn update_priv_banner(&self, processes: &[ProcInfo]) {
+        // Only show after the first tick (tick 1 has None rates for all processes)
+        // and only when some processes have readable disk I/O while others do not.
+        if actions::privileged_reads_enabled() || self.ticks.get() < 2 {
+            self.priv_banner.set_visible(false);
             return;
-        };
-        let desc = sorter.primary_sort_order() == gtk::SortType::Descending;
-        *self.sort.borrow_mut() = (*key, desc);
-        self.rebuild();
+        }
+        let any_hidden = processes.iter().any(|p| p.disk_bps.is_none());
+        let any_visible = processes.iter().any(|p| p.disk_bps.is_some());
+        self.priv_banner.set_visible(any_hidden && any_visible);
     }
 
     fn set_query(&self, text: &str) {
@@ -677,14 +802,14 @@ impl AppsView {
     }
 
     fn update_buttons(&self) {
-        let ok = self
+        let enabled = self
             .selected_row()
             .is_some_and(|r| r.kind() != RowKind::Section && !r.proc().pids.is_empty());
-        self.terminate_btn.set_sensitive(ok);
-        self.kill_btn.set_sensitive(ok);
+        self.terminate_btn.set_sensitive(enabled);
+        self.kill_btn.set_sensitive(enabled);
     }
 
-    fn act(self: &Rc<Self>, mode: KillMode) {
+    fn end_selected(self: &Rc<Self>, mode: KillMode) {
         let Some(row) = self.selected_row() else {
             return;
         };
@@ -695,8 +820,8 @@ impl AppsView {
         let t = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let mut denied = Vec::new();
-            let mut done = 0;
             let mut errors = Vec::new();
+            let mut done = 0usize;
             for pid in data.pids {
                 let res = match mode {
                     KillMode::Terminate => actions::terminate(pid).await,
@@ -711,8 +836,10 @@ impl AppsView {
             let Some(t) = t.upgrade() else {
                 return;
             };
-            if done > 0 {
-                (t.toast)(format!("{done} Prozess(e) beendet"));
+            if done == 1 {
+                (t.toast)("Ended 1 process".into());
+            } else if done > 1 {
+                (t.toast)(format!("Ended {done} processes"));
             }
             for e in errors {
                 (t.toast)(e);
@@ -730,9 +857,9 @@ impl AppsView {
     fn ask_privileged(self: &Rc<Self>, name: String, pids: Vec<i32>, signal: KillSignal) {
         let dialog = gtk::AlertDialog::builder()
             .modal(true)
-            .message(format!("„{name}“ mit Administratorrechten beenden?"))
-            .detail("Für diesen Prozess fehlen die Berechtigungen. Mit Administratorrechten kann er trotzdem beendet werden.")
-            .buttons(["Abbrechen", "Mit Administratorrechten beenden"])
+            .message(format!("End \"{name}\" with administrator privileges?"))
+            .detail("This process requires administrator privileges to end")
+            .buttons(["Cancel", "End with privileges"])
             .cancel_button(0)
             .default_button(0)
             .build();
@@ -750,7 +877,7 @@ impl AppsView {
                         return;
                     };
                     match result {
-                        Ok(()) => (t.toast)(format!("Prozess {pid} beendet")),
+                        Ok(()) => (t.toast)(format!("Ended process {pid}")),
                         Err(e) => (t.toast)(describe(&e)),
                     }
                 }
@@ -764,6 +891,7 @@ impl AppsView {
     }
 
     pub fn update(self: &Rc<Self>, processes: &[ProcInfo]) {
+        self.ticks.set(self.ticks.get().saturating_add(1));
         *self.last.borrow_mut() = processes.to_vec();
         self.apply(processes);
     }
@@ -782,7 +910,6 @@ impl AppsView {
             registry.retain(|k, _| alive.contains(k));
         }
         if !self.expanded_once.get() && self.tree.n_items() > 0 {
-            // Erst alle Abschnittszeilen einsammeln: Aufklappen verschiebt die Indizes.
             let sections: Vec<gtk::TreeListRow> = (0..self.tree.n_items())
                 .filter_map(|i| self.tree.row(i))
                 .filter(|r| r.depth() == 0)
@@ -799,21 +926,19 @@ impl AppsView {
             self.restore_selection(&key);
         }
         let apps = processes.iter().filter(|p| p.app_id.is_some()).count();
-        self.summary.set_label(&format!(
-            "{} Prozesse, davon {} in Apps",
-            processes.len(),
-            apps
-        ));
+        self.summary
+            .set_label(&format!("{} processes, {} in apps", processes.len(), apps));
+        self.update_priv_banner(processes);
         self.update_buttons();
     }
 
     fn restore_selection(&self, key: &str) {
-        let model = &self.selection;
-        for i in 0..model.n_items() {
-            if let Some(r) = model.item(i).and_then(|o| row_of(&o)) {
+        let n = self.selection.n_items();
+        for i in 0..n {
+            if let Some(r) = self.selection.item(i).and_then(|o| row_of(&o)) {
                 if r.key() == key {
-                    if model.selected() != i {
-                        model.set_selected(i);
+                    if self.selection.selected() != i {
+                        self.selection.set_selected(i);
                     }
                     return;
                 }
@@ -826,30 +951,30 @@ impl AppsView {
 mod tests {
     use super::*;
 
-    fn p(pid: i32, ppid: i32, name: &str, app: Option<&str>, mem: u64) -> ProcInfo {
+    fn proc_info(pid: i32, ppid: i32, name: &str, app: Option<&str>) -> ProcInfo {
         ProcInfo {
             pid,
             ppid,
             name: name.into(),
-            cmdline: String::new(),
-            user: None,
+            cmdline: name.into(),
+            user: Some("user".into()),
             app_id: app.map(str::to_owned),
-            cpu_pct: 0.0,
-            mem_bytes: mem,
+            cpu_pct: Some(1.5),
+            mem_bytes: 100 * 1024 * 1024,
             swap_bytes: 0,
-            disk_bps: 0,
+            disk_bps: Some(1_500_000),
             gpu_pct: None,
             gpu_mem_bytes: None,
         }
     }
 
     #[test]
-    fn groups_apps_and_builds_process_tree() {
+    fn tree_groups_apps_without_double_counting_children() {
         let procs = vec![
-            p(1, 0, "systemd", None, 10),
-            p(10, 1, "Browser", Some("browser"), 100),
-            p(11, 10, "Browser", Some("browser"), 50),
-            p(20, 1, "Editor", Some("editor"), 30),
+            proc_info(1, 0, "systemd", None),
+            proc_info(10, 1, "browser", Some("browser")),
+            proc_info(11, 10, "browser-tab", Some("browser")),
+            proc_info(20, 1, "editor", Some("editor")),
         ];
         let tree = build_tree(&procs);
         assert_eq!(tree.len(), 2);
@@ -860,8 +985,10 @@ mod tests {
             .iter()
             .find(|n| n.key == "app:browser")
             .unwrap();
-        assert_eq!(browser.data.mem, 150);
         assert_eq!(browser.data.count, 2);
+        assert!((browser.data.cpu.unwrap() - 3.0).abs() < 1e-6);
+        assert_eq!(browser.data.mem, 200 * 1024 * 1024);
+        assert_eq!(browser.data.disk, Some(3_000_000));
         assert_eq!(browser.children.len(), 1);
         assert_eq!(browser.children[0].children.len(), 1);
         let editor = apps
@@ -878,21 +1005,65 @@ mod tests {
     }
 
     #[test]
-    fn sorting_orders_by_memory_and_name() {
-        let node = |key: &str, name: &str, mem: u64| Node {
-            key: key.into(),
-            kind: RowKind::Item,
-            data: ProcData {
-                name: name.into(),
-                mem,
-                ..Default::default()
-            },
-            children: vec![],
-        };
-        let mut nodes = vec![node("a", "b", 5), node("b", "a", 9)];
-        sort_nodes(&mut nodes, SortCol::Mem, true);
-        assert_eq!(nodes[0].key, "b");
-        sort_nodes(&mut nodes, SortCol::Name, false);
-        assert_eq!(nodes[0].key, "b");
+    fn sorting_keeps_na_at_bottom_in_both_directions() {
+        let mut p1 = proc_info(1, 0, "alpha", None);
+        p1.gpu_pct = None;
+        let mut p2 = proc_info(2, 0, "beta", None);
+        p2.gpu_pct = Some(10.0);
+        let mut p3 = proc_info(3, 0, "gamma", None);
+        p3.gpu_pct = Some(40.0);
+
+        let mut nodes = vec![
+            leaf("p", &p1, vec![]),
+            leaf("p", &p2, vec![]),
+            leaf("p", &p3, vec![]),
+        ];
+
+        sort_nodes(&mut nodes, SortCol::Gpu, false);
+        let asc: Vec<_> = nodes.iter().map(|n| n.data.name.as_str()).collect();
+        assert_eq!(asc, vec!["beta", "gamma", "alpha"]);
+
+        sort_nodes(&mut nodes, SortCol::Gpu, true);
+        let desc: Vec<_> = nodes.iter().map(|n| n.data.name.as_str()).collect();
+        assert_eq!(desc, vec!["gamma", "beta", "alpha"]);
+    }
+
+    #[test]
+    fn process_cells_render_none_rates_as_dash_and_not_zero() {
+        let mut p = proc_info(42, 1, "worker", None);
+        let node = leaf("p", &p, vec![]);
+        let cells = cell_strings(node.kind, &node.data);
+        assert_eq!(cells[1], "42");
+        assert_eq!(cells[2], "2%");
+        assert_eq!(cells[3], "100 MiB");
+        assert_eq!(cells[5], "1.5 MB/s");
+        assert_eq!(cells[6], "N/A");
+        assert_eq!(cells[7], "N/A");
+
+        p.cpu_pct = None;
+        p.disk_bps = None;
+        let none_node = leaf("p", &p, vec![]);
+        let none_cells = cell_strings(none_node.kind, &none_node.data);
+        assert_eq!(none_cells[2], "–");
+        assert_eq!(none_cells[5], "–");
+    }
+
+    #[test]
+    fn describe_formats_english_action_errors() {
+        assert_eq!(
+            describe(&ActionError::PermissionDenied),
+            "Permission denied"
+        );
+        assert_eq!(describe(&ActionError::NotFound), "No longer running");
+        assert_eq!(
+            describe(&ActionError::BusUnavailable("no bus".into())),
+            "D-Bus unavailable"
+        );
+        assert_eq!(
+            describe(&ActionError::JobFailed {
+                result: "timeout".into()
+            }),
+            "Action failed (timed out)"
+        );
     }
 }
