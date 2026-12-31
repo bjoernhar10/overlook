@@ -506,7 +506,7 @@ impl AppsView {
                 label.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 if numeric {
                     label.set_xalign(1.0);
-                    label.set_margin_end(if i == 7 { 16 } else { 8 });
+                    label.set_margin_end(0);
                     label.add_css_class("num");
                 } else {
                     label.set_xalign(0.0);
@@ -558,6 +558,9 @@ impl AppsView {
                         label.remove_css_class(class);
                     }
                 }
+                if !is_cpu {
+                    crate::theme::bind_tooltip(&label);
+                }
                 let binding = row
                     .bind_property(&prop, &label, "label")
                     .sync_create()
@@ -579,13 +582,14 @@ impl AppsView {
             column.set_resizable(true);
             if *expand {
                 column.set_expand(true);
-                column.set_fixed_width(160);
+                column.set_fixed_width(200);
             } else {
                 column.set_fixed_width(match i {
-                    1 => 76,
+                    1 => 72,
                     2 | 6 => 76,
-                    4 => 92,
-                    7 => 124,
+                    4 => 104,
+                    7 => 116,
+                    3 => 112,
                     _ => 104,
                 });
             }
@@ -613,6 +617,12 @@ impl AppsView {
 
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_child(Some(&view));
+        scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        crate::theme::align_numeric_headers(
+            &view,
+            &[1, 2, 3, 4, 5, 6, 7],
+            Some((2, "Share of total CPU capacity")),
+        );
         scroll.set_vexpand(true);
         scroll.set_hexpand(true);
         scroll.add_css_class("table-scroll");

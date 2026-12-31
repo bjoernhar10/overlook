@@ -182,13 +182,40 @@ impl App {
             .and_then(|s| s.gpus.first().map(|g| g.id.clone()))
             .unwrap_or_else(|| "gpu:0000:03:00.0".to_owned());
 
+        let mut all = Vec::new();
+        if std::env::var_os("TM_SCREENSHOT_ALL").is_some() {
+            if let Some(snap) = self.last_snapshot.as_ref() {
+                for d in devices::devices(snap, &self.history) {
+                    let name = match d.kind {
+                        devices::DeviceKind::Cpu => "cpu".to_owned(),
+                        devices::DeviceKind::Mem => "memory".to_owned(),
+                        devices::DeviceKind::Gpu => "gpu".to_owned(),
+                        devices::DeviceKind::Fan => "fan".to_owned(),
+                        devices::DeviceKind::Disk | devices::DeviceKind::Net => {
+                            d.title.to_lowercase().replace(' ', "-")
+                        }
+                    };
+                    all.push((name, Tab::Performance, Some(d.id)));
+                }
+            }
+            all.push(("processes".to_owned(), Tab::Processes, None));
+            all.push(("services".to_owned(), Tab::Services, None));
+        }
         glib::spawn_future_local(async move {
-            let shots: Vec<(&str, Tab, Option<String>)> = vec![
-                ("01-performance-cpu", Tab::Performance, Some("cpu".into())),
-                ("02-performance-gpu", Tab::Performance, Some(gpu_id)),
-                ("03-processes", Tab::Processes, None),
-                ("04-services", Tab::Services, None),
-            ];
+            let shots: Vec<(String, Tab, Option<String>)> = if all.is_empty() {
+                vec![
+                    (
+                        "01-performance-cpu".into(),
+                        Tab::Performance,
+                        Some("cpu".into()),
+                    ),
+                    ("02-performance-gpu".into(), Tab::Performance, Some(gpu_id)),
+                    ("03-processes".into(), Tab::Processes, None),
+                    ("04-services".into(), Tab::Services, None),
+                ]
+            } else {
+                all
+            };
             for (name, tab, device) in shots {
                 stack.set_visible_child_name(tab.name());
                 for (i, btn) in tab_btns.iter().enumerate() {
@@ -216,14 +243,21 @@ impl App {
 
 fn save_widget_png(widget: &impl IsA<gtk::Widget>, path: &std::path::Path) {
     let paintable = gtk::WidgetPaintable::new(Some(widget));
-    let w = widget.width().max(1);
-    let h = widget.height().max(1);
+    // Capture the complete window surface, including its decoration.
+    let native = match widget.native() {
+        Some(n) => n,
+        None => return,
+    };
+    let (w, h) = native
+        .surface()
+        .filter(|_| std::env::var_os("TM_SCREENSHOT_SIZE").is_some())
+        .map(|s| (s.width(), s.height()))
+        .unwrap_or((widget.width().max(1), widget.height().max(1)));
+    let w = w.max(1);
+    let h = h.max(1);
     let snapshot = gtk::Snapshot::new();
     paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
     let Some(node) = snapshot.to_node() else {
-        return;
-    };
-    let Some(native) = widget.native() else {
         return;
     };
     let Some(renderer) = native.renderer() else {
@@ -242,10 +276,15 @@ impl SimpleComponent for App {
     type Widgets = ();
 
     fn init_root() -> Self::Root {
+        let size = std::env::var("TM_SCREENSHOT_SIZE").ok().and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?))
+        });
+        let (width, height) = size.unwrap_or((1280, 820));
         adw::ApplicationWindow::builder()
             .title(APP_NAME)
-            .default_width(1280)
-            .default_height(820)
+            .default_width(width)
+            .default_height(height)
             .build()
     }
 
@@ -305,12 +344,17 @@ impl SimpleComponent for App {
             });
             tabs_box.append(btn);
         }
+        let brand = gtk::Label::new(Some(APP_NAME));
+        brand.add_css_class("app-name");
+        brand.set_valign(gtk::Align::Center);
+        header.pack_start(&brand);
         header.pack_start(&tabs_box);
 
         let search_btn = gtk::ToggleButton::new();
         search_btn.set_icon_name("system-search-symbolic");
         search_btn.set_tooltip_text(Some("Search (Ctrl+F)"));
         search_btn.add_css_class("search-btn");
+        search_btn.update_property(&[gtk::accessible::Property::Label("Search")]);
         {
             let s = sender.clone();
             search_btn.connect_clicked(move |_| s.input(Msg::ToggleSearch));
@@ -327,6 +371,7 @@ impl SimpleComponent for App {
         menu_btn.set_icon_name("open-menu-symbolic");
         menu_btn.set_tooltip_text(Some("Menu"));
         menu_btn.set_menu_model(Some(&menu));
+        menu_btn.update_property(&[gtk::accessible::Property::Label("Menu")]);
         header.pack_end(&menu_btn);
         header.pack_end(&search_btn);
 

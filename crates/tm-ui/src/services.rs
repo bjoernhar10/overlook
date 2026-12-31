@@ -242,12 +242,12 @@ impl ServicesView {
 
         let mut columns = Vec::new();
         let titles = [
-            ("Name", true, 0),
-            ("Description", true, 0),
-            ("Status", false, 132),
-            ("Start type", false, 136),
+            ("Name", true, 240),
+            ("Description", true, 240),
+            ("Status", false, 112),
+            ("Start type", false, 112),
             ("PID", false, 72),
-            ("Memory", false, 120),
+            ("Memory", false, 96),
         ];
         for (i, (title, expand, width)) in titles.iter().enumerate() {
             let factory = gtk::SignalListItemFactory::new();
@@ -262,7 +262,7 @@ impl ServicesView {
                 label.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 if numeric {
                     label.set_xalign(1.0);
-                    label.set_margin_end(if i == 5 { 16 } else { 8 });
+                    label.set_margin_end(0);
                     label.add_css_class("num");
                 } else {
                     label.set_xalign(0.0);
@@ -355,6 +355,12 @@ impl ServicesView {
                         dot.add_css_class(status_text(&info_of(&d)).1);
                     }
                 }
+                if i <= 1 {
+                    crate::theme::bind_tooltip(&label);
+                }
+                if i == 1 {
+                    label.add_css_class("description-cell");
+                }
                 let binding = row
                     .bind_property(&prop, &label, "label")
                     .sync_create()
@@ -374,10 +380,9 @@ impl ServicesView {
             });
             let column = gtk::ColumnViewColumn::new(Some(title), Some(factory));
             column.set_resizable(true);
+            column.set_fixed_width(*width);
             if *expand {
                 column.set_expand(true);
-            } else {
-                column.set_fixed_width(*width);
             }
             column.set_sorter(Some(&gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)));
             view.append_column(&column);
@@ -386,6 +391,7 @@ impl ServicesView {
 
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_child(Some(&view));
+        scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
         scroll.set_vexpand(true);
         scroll.set_hexpand(true);
         scroll.add_css_class("table-scroll");
@@ -417,6 +423,7 @@ impl ServicesView {
         let enable_btn = gtk::Button::with_label("Enable");
         let refresh_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
         refresh_btn.set_tooltip_text(Some("Reload services"));
+        refresh_btn.update_property(&[gtk::accessible::Property::Label("Reload services")]);
         refresh_btn.add_css_class("action");
         for b in [&start_btn, &stop_btn, &restart_btn, &enable_btn] {
             b.add_css_class("action");
@@ -434,8 +441,6 @@ impl ServicesView {
         hint.add_css_class("hint");
         hint.set_visible(false);
         hint.set_tooltip_text(Some("Sample data is being displayed"));
-        bar.append(&chips);
-        bar.append(&hint);
         bar.append(&summary);
         bar.append(&start_btn);
         bar.append(&stop_btn);
@@ -443,10 +448,20 @@ impl ServicesView {
         bar.append(&enable_btn);
         bar.append(&refresh_btn);
 
+        let filters = gtk::Box::new(gtk::Orientation::Horizontal, crate::theme::space::S);
+        filters.add_css_class("filter-bar");
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        filters.append(&chips);
+        filters.append(&spacer);
+        filters.append(&hint);
+
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("page");
+        root.append(&filters);
         root.append(&scroll);
         root.append(&bar);
+        crate::theme::align_numeric_headers(&view, &[4, 5], None);
 
         let this = Rc::new(Self {
             root,

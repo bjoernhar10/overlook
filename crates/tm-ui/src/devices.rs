@@ -23,6 +23,7 @@ pub struct Device {
     pub kind: DeviceKind,
     pub title: String,
     pub subtitle: String,
+    pub help: Option<String>,
     pub value: String,
     pub spark: Vec<Option<f64>>,
     pub spark_scale: Scale,
@@ -84,7 +85,7 @@ fn bytes_label(v: f64) -> String {
 }
 
 fn rpm_label(v: f64) -> String {
-    format::decimal(v, 0)
+    format!("{} RPM", format::decimal(v, 0))
 }
 
 fn series(label: &str, color: Rgb, values: Vec<Option<f64>>, fill: bool) -> graph::Series {
@@ -225,6 +226,8 @@ pub fn devices(s: &Snapshot, h: &HistoryStore) -> Vec<Device> {
     let mut out = Vec::new();
     out.push(Device {
         id: s.cpu.id.clone(),
+
+        help: None,
         kind: DeviceKind::Cpu,
         title: "CPU".into(),
         subtitle: short_cpu(&s.cpu.model),
@@ -240,6 +243,8 @@ pub fn devices(s: &Snapshot, h: &HistoryStore) -> Vec<Device> {
     };
     out.push(Device {
         id: s.mem.id.clone(),
+
+        help: None,
         kind: DeviceKind::Mem,
         title: "Memory".into(),
         subtitle: if s.mem.total_bytes > 0 {
@@ -266,7 +271,8 @@ pub fn devices(s: &Snapshot, h: &HistoryStore) -> Vec<Device> {
             id: d.id.clone(),
             kind: DeviceKind::Disk,
             title: format!("Disk {}", d.name),
-            subtitle: format!("{} · {}", disk_kind(d.kind), d.model),
+            subtitle: d.model.clone(),
+            help: None,
             value: format::opt_percent_whole(d.busy_pct),
             spark: h.values(&d.id, "busy"),
             spark_scale: Scale::Fixed(100.0),
@@ -286,12 +292,12 @@ pub fn devices(s: &Snapshot, h: &HistoryStore) -> Vec<Device> {
             id: n.id.clone(),
             kind: DeviceKind::Net,
             title: n.iface.clone(),
-            subtitle: format!(
-                "{} · ↓ {} ↑ {}",
-                net_kind(n.kind),
+            subtitle: net_kind(n.kind).to_owned(),
+            help: Some(format!(
+                "Receive {} · Send {}",
                 opt_net_rate(n.rx_bps),
                 opt_net_rate(n.tx_bps)
-            ),
+            )),
             value: opt_net_rate(total),
             spark: combine_opt_sum(&rx, &tx),
             spark_scale: Scale::Auto { floor: 100_000.0 },
@@ -304,6 +310,7 @@ pub fn devices(s: &Snapshot, h: &HistoryStore) -> Vec<Device> {
             kind: DeviceKind::Gpu,
             title: "GPU".into(),
             subtitle: g.name.clone(),
+            help: None,
             value: format::opt_percent_whole(g.util_pct),
             spark: h.values(&g.id, "util"),
             spark_scale: Scale::Fixed(100.0),
@@ -316,6 +323,7 @@ pub fn devices(s: &Snapshot, h: &HistoryStore) -> Vec<Device> {
             kind: DeviceKind::Fan,
             title: fan.label.clone(),
             subtitle: "Fan".into(),
+            help: None,
             value: format::rpm(fan.rpm),
             spark: h.values(&fan.id, "rpm"),
             spark_scale: Scale::Auto { floor: 2000.0 },
@@ -681,8 +689,14 @@ mod tests {
         let list = devices(&s, &h);
         let net = list.iter().find(|d| d.id == s.nets[0].id).unwrap();
         assert_eq!(net.value, "3.0 Mbit/s");
-        assert!(net.subtitle.contains("1.0 Mbit/s"));
-        assert!(net.subtitle.contains("2.0 Mbit/s"));
+        assert_eq!(net.subtitle, "Ethernet");
+        let det = detail(&s, &h, &s.nets[0].id).unwrap();
+        assert_eq!(det.facts[0].value, "1.0 Mbit/s");
+        assert_eq!(det.facts[1].value, "2.0 Mbit/s");
+        assert_eq!(
+            net.help.as_deref(),
+            Some("Receive 1.0 Mbit/s · Send 2.0 Mbit/s")
+        );
     }
 
     #[test]

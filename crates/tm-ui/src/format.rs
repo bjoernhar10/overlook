@@ -64,7 +64,7 @@ pub fn opt_bytes(value: Option<u64>) -> String {
 /// Compact IEC byte label for graph Y-axes (e.g. `0`, `4.0 GiB`).
 pub fn bytes_axis(value: f64) -> String {
     if !value.is_finite() || value <= 0.0 {
-        return "0".to_owned();
+        return "0 B".to_owned();
     }
     bytes(value.round() as u64)
 }
@@ -89,9 +89,9 @@ pub fn disk_rate(bytes_per_sec: u64) -> String {
 /// Compact decimal disk throughput label for graph Y-axes.
 pub fn disk_rate_axis(bytes_per_sec: f64) -> String {
     if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
-        return "0".to_owned();
+        return "0 B/s".to_owned();
     }
-    disk_rate(bytes_per_sec.round() as u64)
+    trim_axis(disk_rate(bytes_per_sec.round() as u64))
 }
 
 /// Network throughput in decimal bits/s (bit/s, Kbit/s, Mbit/s, Gbit/s).
@@ -123,9 +123,13 @@ pub fn net_bits_per_sec(bits_per_sec: f64) -> String {
 /// Compact network throughput label for graph Y-axes (input is in bits/s).
 pub fn net_rate_axis(bits_per_sec: f64) -> String {
     if !bits_per_sec.is_finite() || bits_per_sec <= 0.0 {
-        return "0".to_owned();
+        return "0 bit/s".to_owned();
     }
-    net_bits_per_sec(bits_per_sec)
+    trim_axis(net_bits_per_sec(bits_per_sec))
+}
+
+fn trim_axis(label: String) -> String {
+    label.replacen(".0 ", " ", 1)
 }
 
 /// Clock speed in MHz, switching to GHz at 1000 MHz.
@@ -172,7 +176,7 @@ mod tests {
         assert_eq!(bytes(1_300_234_240), "1.2 GiB");
         assert_eq!(bytes(200 * 1024 * 1024), "200 MiB");
         assert_eq!(bytes(3 * 1024u64.pow(4)), "3.0 TiB");
-        assert_eq!(bytes_axis(0.0), "0");
+        assert_eq!(bytes_axis(0.0), "0 B");
         assert_eq!(bytes_axis(4.0 * 1024.0 * 1024.0 * 1024.0), "4.0 GiB");
     }
 
@@ -184,7 +188,7 @@ mod tests {
         assert_eq!(disk_rate(1_500_000), "1.5 MB/s");
         assert_eq!(disk_rate(250_000_000), "250 MB/s");
         assert_eq!(disk_rate(2_500_000_000), "2.5 GB/s");
-        assert_eq!(disk_rate_axis(0.0), "0");
+        assert_eq!(disk_rate_axis(0.0), "0 B/s");
         assert_eq!(disk_rate_axis(1_500_000.0), "1.5 MB/s");
     }
 
@@ -195,8 +199,8 @@ mod tests {
         assert_eq!(net_rate(125_000), "1.0 Mbit/s");
         assert_eq!(net_rate(12_500_000), "100 Mbit/s");
         assert_eq!(net_rate(125_000_000), "1.0 Gbit/s");
-        assert_eq!(net_rate_axis(0.0), "0");
-        assert_eq!(net_rate_axis(10_000_000.0), "10.0 Mbit/s");
+        assert_eq!(net_rate_axis(0.0), "0 bit/s");
+        assert_eq!(net_rate_axis(10_000_000.0), "10 Mbit/s");
     }
 
     #[test]

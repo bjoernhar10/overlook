@@ -28,8 +28,7 @@ pub const SAPPHIRE: Rgb = rgb(0x74c7ec);
 pub const GREEN: Rgb = rgb(0xa6e3a1);
 pub const LAVENDER: Rgb = rgb(0xb4befe);
 pub const PINK: Rgb = rgb(0xf5c2e7);
-const GRID: Rgb = rgb(0x313244);
-const AXIS_TEXT: Rgb = rgb(0x7f849c);
+const AXIS_TEXT: Rgb = rgb(0x9399b2);
 const PANEL: Rgb = rgb(0x181825);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,8 +84,8 @@ pub fn graph_area(spec: SharedSpec, height: i32) -> gtk::DrawingArea {
 #[allow(clippy::type_complexity)]
 pub fn sparkline(values: Rc<RefCell<(Vec<Option<f64>>, Rgb, Scale)>>) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
-    area.set_content_width(84);
-    area.set_content_height(22);
+    area.set_content_width(64);
+    area.set_content_height(16);
     area.set_draw_func(move |_, cr, w, h| {
         let v = values.borrow();
         draw_spark(cr, f64::from(w), f64::from(h), &v.0, v.1, v.2);
@@ -295,41 +294,63 @@ fn draw_series(
     }
 }
 
-fn text(cr: &Context, s: &str, x: f64, y: f64, right_align: bool) {
+fn text_width(cr: &Context, s: &str) -> f64 {
     cr.select_font_face("Inter", FontSlant::Normal, FontWeight::Normal);
     cr.set_font_size(11.0);
-    let ext = cr.text_extents(s).ok();
-    let w = ext.map(|e| e.width()).unwrap_or(0.0);
+    cr.text_extents(s)
+        .map(|e| (e.x_bearing() + e.width()).max(e.x_advance()))
+        .unwrap_or(0.0)
+}
+
+fn text(cr: &Context, s: &str, x: f64, y: f64, right_align: bool) {
+    let w = text_width(cr, s);
     let x = if right_align { x - w } else { x };
     cr.move_to(x, y);
     let _ = cr.show_text(s);
 }
 
 pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
-    let left = 72.0;
+    let max = upper_bound(&spec.series, spec.scale);
+    let intervals = if h < 120.0 { 2 } else { 4 };
+    let labels: Vec<String> = (0..=intervals)
+        .map(|i| {
+            let frac = f64::from(i) / f64::from(intervals);
+            let value = max * (1.0 - frac);
+            if i == intervals && max > 0.0 {
+                // Keep the zero baseline in the same unit as the top of the axis.
+                let upper = (spec.y_label)(max);
+                if let Some((_, unit)) = upper.split_once(' ') {
+                    return format!("0 {unit}");
+                }
+            }
+            (spec.y_label)(value)
+        })
+        .collect();
+    let label_width = labels
+        .iter()
+        .map(|s| text_width(cr, s))
+        .fold(0.0_f64, f64::max);
+    let left = ((label_width + 8.0) / 4.0).ceil().max(14.0) * 4.0;
     let right = 4.0;
-    let top = 4.0;
-    let bottom = 22.0;
+    let top = 8.0;
+    let bottom = 28.0;
     let pw = (w - left - right).max(10.0);
     let ph = (h - top - bottom).max(10.0);
 
-    rounded_rect(cr, left, top, pw, ph, f64::from(crate::theme::RADIUS_PANEL));
-    cr.set_source_rgb(PANEL.0, PANEL.1, PANEL.2);
-    let _ = cr.fill_preserve();
+    let _ = cr.save();
+    cr.rectangle(left, top, pw, ph);
     cr.clip();
-
-    let max = upper_bound(&spec.series, spec.scale);
 
     // Subtle instrument grid: 4 horizontal intervals, 6 vertical intervals (10 s each).
     cr.set_line_width(1.0);
-    cr.set_source_rgba(0.804, 0.839, 0.957, 0.07);
-    for i in 1..4 {
-        let y = (top + ph * f64::from(i) / 4.0).round() + 0.5;
+    cr.set_source_rgba(0.804, 0.839, 0.957, 0.08);
+    for i in 0..=intervals {
+        let y = (top + ph * f64::from(i) / f64::from(intervals)).floor() + 0.5;
         cr.move_to(left, y);
         cr.line_to(left + pw, y);
     }
-    for i in 1..6 {
-        let x = (left + pw * f64::from(i) / 6.0).round() + 0.5;
+    for i in 1..=6 {
+        let x = (left + pw * f64::from(i) / 6.0).floor() + 0.5;
         cr.move_to(x, top);
         cr.line_to(x, top + ph);
     }
@@ -347,9 +368,9 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
         cr.set_source_rgb(PANEL.0, PANEL.1, PANEL.2);
         cr.rectangle(
             left + pw / 2.0 - tw / 2.0 - 8.0,
-            top + ph / 2.0 - 11.0,
+            top + ph / 2.0 - 12.0,
             tw + 16.0,
-            22.0,
+            24.0,
         );
         let _ = cr.fill();
         cr.set_source_rgb(AXIS_TEXT.0, AXIS_TEXT.1, AXIS_TEXT.2);
@@ -362,45 +383,28 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
             cr,
             s,
             left,
-            top,
+            top + 2.0,
             pw,
-            ph,
+            ph - 4.0,
             max,
             if s.fill { 0.13 } else { 0.0 },
             1.5,
             true,
         );
     }
-    cr.reset_clip();
-
-    // Hairline border matching panel radius token.
-    rounded_rect(
-        cr,
-        left + 0.5,
-        top + 0.5,
-        pw - 1.0,
-        ph - 1.0,
-        f64::from(crate::theme::RADIUS_PANEL) - 0.5,
-    );
-    cr.set_source_rgb(GRID.0, GRID.1, GRID.2);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
+    let _ = cr.restore();
 
     // Axis labels
     cr.set_source_rgb(AXIS_TEXT.0, AXIS_TEXT.1, AXIS_TEXT.2);
-    for i in 0..=4 {
-        let frac = f64::from(i) / 4.0;
-        let value = max * (1.0 - frac);
+    for (i, label) in labels.iter().enumerate() {
+        let frac = i as f64 / f64::from(intervals);
         let y = top + ph * frac;
-        let y = (y + 4.0).clamp(top + 10.0, top + ph + 3.0);
-        text(cr, &(spec.y_label)(value), left - 8.0, y, true);
+        text(cr, label, left - 8.0, y + 4.0, true);
     }
-    let base = top + ph + 16.0;
-    text(cr, "60s ago", left, base, false);
-    let mid = "30s ago";
-    cr.select_font_face("Inter", FontSlant::Normal, FontWeight::Normal);
-    cr.set_font_size(11.0);
-    let mw = cr.text_extents(mid).map(|e| e.width()).unwrap_or(0.0);
+    let base = top + ph + 20.0;
+    text(cr, "60 s ago", left, base, false);
+    let mid = "30 s ago";
+    let mw = text_width(cr, mid);
     text(cr, mid, left + pw / 2.0 - mw / 2.0, base, false);
     text(cr, "Now", left + pw, base, true);
 }
