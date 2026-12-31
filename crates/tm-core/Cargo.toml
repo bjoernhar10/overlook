@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 libc = "0.2.192"
+nix = { version = "0.32.0", default-features = false, features = ["signal", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

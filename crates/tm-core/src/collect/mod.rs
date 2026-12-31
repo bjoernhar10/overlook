@@ -10,12 +10,12 @@ pub mod fans;
 pub mod gpu;
 pub mod mem;
 pub mod net;
+pub mod procs;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::mock::mock_snapshot;
 use crate::model::Snapshot;
 
 /// Wurzelpfade für /proc und /sys.
@@ -56,13 +56,14 @@ impl Default for SysRoot {
 
 /// Sammelt Snapshots und merkt sich die vorherigen Zählerstände für Deltas.
 ///
-/// Prozesse sind in M2 noch Beispieldaten; die echte Prozesserfassung folgt in M3.
+/// Prozesse werden aus /proc gelesen.
 pub struct Collector {
     root: SysRoot,
     cpu: cpu::CpuCollector,
     disk: disk::DiskCollector,
     net: net::NetCollector,
     gpu: gpu::GpuCollector,
+    procs: procs::ProcCollector,
 }
 
 impl Collector {
@@ -78,12 +79,18 @@ impl Collector {
             disk: disk::DiskCollector::new(root.clone()),
             net: net::NetCollector::new(root.clone()),
             gpu: gpu::GpuCollector::new(root.clone()),
+            procs: procs::ProcCollector::new(root.clone()),
             root,
         }
     }
 
     pub fn root(&self) -> &SysRoot {
         &self.root
+    }
+
+    /// Ändert die Optionen der Prozesserfassung, z. B. Kernel-Threads anzeigen.
+    pub fn set_proc_options(&mut self, options: procs::ProcOptions) {
+        self.procs.set_options(options);
     }
 
     /// Liest einen Snapshot. Raten beziehen sich auf den vorherigen Aufruf;
@@ -94,15 +101,17 @@ impl Collector {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        let gpus = self.gpu.sample(now);
+        let processes = self.procs.sample(now);
         Snapshot {
             ts_ms,
             cpu: self.cpu.sample(now),
             mem: mem::read(&self.root),
             disks: self.disk.sample(now),
             nets: self.net.sample(now),
-            gpus: self.gpu.sample(now),
+            gpus,
             fans: fans::read(&self.root),
-            processes: mock_snapshot().processes,
+            processes,
         }
     }
 }

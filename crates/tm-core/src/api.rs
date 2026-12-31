@@ -23,7 +23,7 @@ impl Sampler {
     ///
     /// Liefert echte Messwerte des laufenden Systems. Raten (CPU-Auslastung,
     /// Byte/s, busy_pct) beziehen sich auf den vorherigen Tick; der erste Tick
-    /// liefert deshalb Raten von 0. Prozesse sind bis M3 Beispieldaten.
+    /// liefert deshalb Raten von 0. Prozesse sind echte Prozessdaten.
     /// Fehler einzelner Collectoren lassen das betroffene Feld leer bzw. None.
     /// Für Beispieldaten siehe [Sampler::spawn_mock].
     /// Den Verlauf (z. B. 60 Sekunden) speichert die UI selbst; Geräte werden über
@@ -128,35 +128,85 @@ fn vary(s: &mut Snapshot, tick: u64) {
     }
 }
 
-/// Aktionen auf Prozessen. Alle Aktionen sind aktuell noch nicht implementiert
-/// und verändern keine laufenden Prozesse.
+/// Aktionen auf Prozessen.
 pub mod procs {
+    use std::process::Command;
+
+    use nix::errno::Errno;
+    use nix::sys::signal::{kill as send_signal, Signal};
+    use nix::unistd::Pid;
+
     use crate::error::ActionError;
+
+    /// Standardpfad des Helpers, wie von der polkit-Policy erwartet.
+    pub const DEFAULT_HELPER_PATH: &str = "/usr/lib/linux-taskmanager/tm-helper";
+
+    /// PID 1 (init) und der eigene Prozess werden nie beendet.
+    fn check_pid(pid: i32) -> Result<(), ActionError> {
+        if pid <= 1 || pid == std::process::id() as i32 {
+            return Err(ActionError::Other("refused".into()));
+        }
+        Ok(())
+    }
+
+    fn signal(pid: i32, sig: Signal) -> Result<(), ActionError> {
+        check_pid(pid)?;
+        send_signal(Pid::from_raw(pid), sig).map_err(|e| match e {
+            Errno::EPERM => ActionError::PermissionDenied,
+            Errno::ESRCH => ActionError::NotFound,
+            other => ActionError::Other(other.to_string()),
+        })
+    }
 
     /// Bittet den Prozess mit SIGTERM um ein reguläres Beenden.
     ///
-    /// Gibt [ActionError::PermissionDenied] zurück, wenn Rechte fehlen, und
-    /// [ActionError::NotFound], wenn der Prozess nicht mehr existiert.
-    /// Vorerst: [ActionError::Unsupported].
-    #[allow(unused_variables)]
+    /// Fehler: [ActionError::PermissionDenied] bei fehlenden Rechten,
+    /// [ActionError::NotFound], wenn der Prozess nicht mehr existiert, und
+    /// [ActionError::Other] mit "refused" für PID <= 1 oder den eigenen Prozess.
     pub fn terminate(pid: i32) -> Result<(), ActionError> {
-        Err(ActionError::Unsupported)
+        signal(pid, Signal::SIGTERM)
     }
 
     /// Beendet den Prozess sofort mit SIGKILL. Fehler wie bei [terminate].
-    /// Vorerst: [ActionError::Unsupported].
-    #[allow(unused_variables)]
     pub fn kill(pid: i32) -> Result<(), ActionError> {
-        Err(ActionError::Unsupported)
+        signal(pid, Signal::SIGKILL)
     }
 
-    /// Erzwingt das Beenden eines fremden Prozesses über tm-helper mit
-    /// pkexec/polkit. Die UI sollte diese Funktion erst nach Bestätigung durch den
-    /// Benutzer aufrufen. Später blockierend, daher nicht im UI-Thread aufrufen.
-    /// Vorerst: [ActionError::Unsupported].
-    #[allow(unused_variables)]
+    /// Pfad des Helpers: TM_HELPER_PATH, sonst [DEFAULT_HELPER_PATH].
+    pub fn helper_path() -> std::path::PathBuf {
+        std::env::var_os("TM_HELPER_PATH")
+            .filter(|v| !v.is_empty())
+            .map(Into::into)
+            .unwrap_or_else(|| DEFAULT_HELPER_PATH.into())
+    }
+
+    /// Beendet einen fremden Prozess per SIGKILL über pkexec und tm-helper.
+    /// polkit fragt dabei nach dem Administratorpasswort. Blockiert bis der
+    /// Dialog beendet ist, daher nicht im UI-Thread aufrufen. Erst nach
+    /// Bestätigung durch den Benutzer aufrufen.
+    ///
+    /// Abbruch oder fehlgeschlagene Authentifizierung (pkexec Exit 126/127)
+    /// ergibt [ActionError::PermissionDenied]. Die Exitcodes des Helpers:
+    /// 3 ungültige PID, 4 verweigert, 5 Prozess nicht gefunden, 6 keine Berechtigung.
     pub fn kill_privileged(pid: i32) -> Result<(), ActionError> {
-        Err(ActionError::Unsupported)
+        check_pid(pid)?;
+        let status = Command::new("pkexec")
+            .arg(helper_path())
+            .arg("kill")
+            .arg(pid.to_string())
+            .arg("KILL")
+            .status()
+            .map_err(|e| {
+                ActionError::Other(format!("pkexec konnte nicht gestartet werden: {e}"))
+            })?;
+        match status.code() {
+            Some(0) => Ok(()),
+            Some(126) | Some(127) | Some(6) => Err(ActionError::PermissionDenied),
+            Some(5) => Err(ActionError::NotFound),
+            Some(4) => Err(ActionError::Other("refused".into())),
+            Some(code) => Err(ActionError::Other(format!("tm-helper Exitcode {code}"))),
+            None => Err(ActionError::Other("pkexec durch Signal beendet".into())),
+        }
     }
 }
 

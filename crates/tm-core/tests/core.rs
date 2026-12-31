@@ -127,10 +127,7 @@ fn sampler_delivers_varying_snapshots() {
 }
 
 #[test]
-fn unimplemented_actions_return_unsupported() {
-    assert_eq!(procs::terminate(1234), Err(ActionError::Unsupported));
-    assert_eq!(procs::kill(1234), Err(ActionError::Unsupported));
-    assert_eq!(procs::kill_privileged(1234), Err(ActionError::Unsupported));
+fn unimplemented_service_actions_return_unsupported() {
     let scope = ServiceScope::System;
     assert_eq!(
         services::start(scope, "test.service"),
@@ -167,5 +164,6 @@ fn real_sampler_starts_with_zero_rates() {
     assert!(first.nets.iter().all(|n| n.rx_bps == 0 && n.tx_bps == 0));
     let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(second.ts_ms >= first.ts_ms);
-    assert_eq!(second.processes, mock_snapshot().processes);
+    assert!(!second.processes.is_empty());
+    assert_ne!(second.processes, mock_snapshot().processes);
 }

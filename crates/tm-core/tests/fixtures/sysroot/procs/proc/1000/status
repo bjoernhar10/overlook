@@ -1,0 +1,4 @@
+Name:	app-host
+Uid:	1000	1000	1000	1000
+VmRSS:	50000 kB
+VmSwap:	2048 kB

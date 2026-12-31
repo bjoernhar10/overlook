@@ -1,0 +1,9 @@
+pos:	0
+flags:	02
+drm-driver:	xe
+drm-client-id:	7
+drm-pdev:	0000:03:00.0
+drm-total-vram0:	100 MiB
+drm-resident-vram0:	80 MiB
+drm-engine-render:	1000000000 ns
+drm-engine-copy:	10000000 ns

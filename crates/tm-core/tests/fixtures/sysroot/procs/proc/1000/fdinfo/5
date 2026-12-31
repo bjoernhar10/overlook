@@ -1,0 +1,5 @@
+drm-driver:	xe
+drm-client-id:	8
+drm-pdev:	0000:03:00.0
+drm-resident-vram0:	20 MiB
+drm-engine-render:	500000000 ns
