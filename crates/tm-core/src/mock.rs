@@ -6,7 +6,7 @@ const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
 
-/// Baut einen festen Beispiel-Snapshot für einen Beispiel-PC.
+/// Baut einen festen Beispiel-Snapshot für einen Beispiel-PC (Ryzen 7 5700X, 32 GB, Arc B580).
 pub fn mock_snapshot() -> Snapshot {
     let per_core_pct = vec![
         18.0, 12.5, 24.0, 8.0, 31.5, 6.5, 14.0, 9.0, 22.0, 11.0, 7.5, 16.0, 5.0, 13.5, 20.0, 10.0,

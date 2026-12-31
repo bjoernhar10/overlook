@@ -38,3 +38,7 @@ Die Fixture `crates/tm-core/fixtures/snapshot.json` lässt sich so neu erzeugen:
 ```sh
 cargo run -q -p tm-cli -- --mock > crates/tm-core/fixtures/snapshot.json
 ```
+
+## Lizenz
+
+GPL-3.0-or-later, siehe `LICENSE`.
