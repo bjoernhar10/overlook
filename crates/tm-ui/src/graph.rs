@@ -84,7 +84,7 @@ pub fn graph_area(spec: SharedSpec, height: i32) -> gtk::DrawingArea {
 pub fn sparkline(values: Rc<RefCell<(Vec<Option<f64>>, Rgb, Scale)>>) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
     area.set_content_width(84);
-    area.set_content_height(28);
+    area.set_content_height(22);
     area.set_draw_func(move |_, cr, w, h| {
         let v = values.borrow();
         draw_spark(cr, f64::from(w), f64::from(h), &v.0, v.1, v.2);
@@ -285,6 +285,28 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
         cr.line_to(x, top + ph);
     }
     let _ = cr.stroke();
+
+    if spec
+        .series
+        .iter()
+        .all(|s| s.values.iter().all(Option::is_none))
+    {
+        cr.select_font_face("Inter", FontSlant::Normal, FontWeight::Normal);
+        cr.set_font_size(13.0);
+        let label = crate::format::NA;
+        let tw = cr.text_extents(label).map(|e| e.width()).unwrap_or(0.0);
+        cr.set_source_rgb(PANEL.0, PANEL.1, PANEL.2);
+        cr.rectangle(
+            left + pw / 2.0 - tw / 2.0 - 8.0,
+            top + ph / 2.0 - 12.0,
+            tw + 16.0,
+            24.0,
+        );
+        let _ = cr.fill();
+        cr.set_source_rgb(0.651, 0.678, 0.784);
+        cr.move_to(left + pw / 2.0 - tw / 2.0, top + ph / 2.0 + 4.0);
+        let _ = cr.show_text(label);
+    }
 
     for s in &spec.series {
         draw_series(

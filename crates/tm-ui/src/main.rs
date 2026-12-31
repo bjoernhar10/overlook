@@ -1,4 +1,4 @@
-//! tm-ui: GTK4-Oberfläche des Linux Task Managers.
+//! tm-ui: GTK4-Oberfläche von Overlook.
 //!
 //! Aufruf: tm-ui [--screenshot-dir VERZEICHNIS] [--screenshot-after SEKUNDEN]
 //! Im Screenshot-Modus werden alle Ansichten als PNG gespeichert und das
@@ -31,7 +31,7 @@ use history::HistoryStore;
 use performance::PerformanceView;
 use services::ServicesView;
 
-const APP_ID: &str = "io.github.bjoernhar10.TaskManager";
+const APP_ID: &str = "io.github.bjoernhar10.Overlook";
 const STYLE: &str = include_str!("style.css");
 
 #[derive(Clone, Debug)]
@@ -126,7 +126,7 @@ impl SimpleComponent for App {
 
     fn init_root() -> Self::Root {
         adw::ApplicationWindow::builder()
-            .title("Task-Manager")
+            .title("Overlook")
             .default_width(1360)
             .default_height(860)
             .build()
@@ -140,7 +140,7 @@ impl SimpleComponent for App {
         load_css();
 
         let header = adw::HeaderBar::new();
-        let title = gtk::Label::new(Some("Task-Manager"));
+        let title = gtk::Label::new(Some("Overlook"));
         title.add_css_class("app-title");
         header.pack_start(&title);
 
@@ -169,7 +169,7 @@ impl SimpleComponent for App {
 
         let menu = gio::Menu::new();
         menu.append(Some("Dienste neu laden"), Some("win.reload-services"));
-        menu.append(Some("Über Task-Manager"), Some("win.about"));
+        menu.append(Some("Über Overlook"), Some("win.about"));
         let menu_btn = gtk::MenuButton::new();
         menu_btn.set_icon_name("open-menu-symbolic");
         menu_btn.add_css_class("icon-button");
@@ -326,7 +326,7 @@ impl SimpleComponent for App {
             }
             Msg::About => {
                 let about = adw::AboutDialog::builder()
-                    .application_name("Task-Manager")
+                    .application_name("Overlook")
                     .version(env!("CARGO_PKG_VERSION"))
                     .license_type(gtk::License::Gpl30)
                     .comments("Leistung, Apps und Dienste im Blick.")
