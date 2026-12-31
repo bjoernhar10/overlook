@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use tm_core::{Collector, DiskKind, NetKind, SysRoot};
+use tm_core::{Collector, DiskKind, GpuVendor, NetKind, SysRoot};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -178,6 +178,86 @@ fn network_interfaces_kinds_and_deltas() {
     assert!((en.rx_bps as f64 / en.tx_bps as f64 - 4.0).abs() < 0.05);
 
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn gpus_amd_intel_nvidia() {
+    let root = copy_fixture("basic", "gpu");
+    let mut c = Collector::with_root(SysRoot::from_root(&root));
+    let first = c.sample().gpus;
+    assert_eq!(first.len(), 3, "{first:#?}");
+
+    let intel = first.iter().find(|g| g.vendor == GpuVendor::Intel).unwrap();
+    assert_eq!(intel.id, "gpu:0000:03:00.0");
+    assert_eq!(intel.name, "Battlemage G21 (Arc B580)");
+    assert_eq!(intel.driver.as_deref(), Some("xe"));
+    assert_eq!(intel.clock_mhz, Some(1200));
+    assert_eq!(intel.temp_c, Some(59.0));
+    // xe stellt keine VRAM-Größe und keine Auslastung in sysfs bereit.
+    assert_eq!(intel.vram_total_bytes, None);
+    assert_eq!(intel.vram_used_bytes, None);
+    assert_eq!(intel.util_pct, None);
+    // Erste Messung: noch kein Energie-Delta.
+    assert_eq!(intel.power_w, None);
+    assert_eq!(intel.enc_pct, None);
+    assert_eq!(intel.dec_pct, None);
+
+    let amd = first.iter().find(|g| g.vendor == GpuVendor::Amd).unwrap();
+    assert_eq!(amd.id, "gpu:0000:0a:00.0");
+    assert_eq!(amd.driver.as_deref(), Some("amdgpu"));
+    assert_eq!(amd.util_pct, Some(37.0));
+    assert_eq!(amd.vram_used_bytes, Some(1_073_741_824));
+    assert_eq!(amd.vram_total_bytes, Some(25_769_803_776));
+    assert_eq!(amd.temp_c, Some(61.0));
+    assert_eq!(amd.power_w, Some(120.0));
+    assert_eq!(amd.clock_mhz, Some(2100));
+
+    let nvidia = first
+        .iter()
+        .find(|g| g.vendor == GpuVendor::Nvidia)
+        .unwrap();
+    assert_eq!(nvidia.name, "AD102 (GeForce RTX 4090)");
+    assert_eq!(nvidia.driver.as_deref(), Some("nvidia"));
+    assert_eq!(nvidia.util_pct, None);
+    assert_eq!(nvidia.power_w, None);
+
+    pause();
+    // +10 J in mindestens 50 ms -> höchstens 200 W, sicher größer 0.
+    write(
+        &root,
+        "sys/devices/pci/0000:03:00.0/hwmon/hwmon4/energy1_input",
+        "1010000000",
+    );
+    let second = c.sample().gpus;
+    let intel = second
+        .iter()
+        .find(|g| g.vendor == GpuVendor::Intel)
+        .unwrap();
+    let power = intel.power_w.expect("Leistung aus Energie-Delta");
+    assert!(power > 0.0 && power <= 200.0, "{power}");
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn fans_with_labels_and_duplicate_chips() {
+    let fans = Collector::with_root(SysRoot::from_root(fixture("basic")))
+        .sample()
+        .fans;
+    let ids: Vec<&str> = fans.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "fan:nct6798-hwmon5/fan1",
+            "fan:nct6798-hwmon5/fan2",
+            "fan:nct6798-hwmon6/fan1",
+            "fan:xe/fan1"
+        ]
+    );
+    assert_eq!(fans[0].label, "CPU Fan");
+    assert_eq!(fans[0].rpm, Some(850));
+    assert_eq!(fans[1].label, "nct6798 fan2");
+    assert_eq!(fans[3].rpm, Some(0));
 }
 
 #[test]

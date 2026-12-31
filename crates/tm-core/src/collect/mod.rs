@@ -6,6 +6,8 @@
 
 pub mod cpu;
 pub mod disk;
+pub mod fans;
+pub mod gpu;
 pub mod mem;
 pub mod net;
 
@@ -60,6 +62,7 @@ pub struct Collector {
     cpu: cpu::CpuCollector,
     disk: disk::DiskCollector,
     net: net::NetCollector,
+    gpu: gpu::GpuCollector,
 }
 
 impl Collector {
@@ -74,6 +77,7 @@ impl Collector {
             cpu: cpu::CpuCollector::new(root.clone()),
             disk: disk::DiskCollector::new(root.clone()),
             net: net::NetCollector::new(root.clone()),
+            gpu: gpu::GpuCollector::new(root.clone()),
             root,
         }
     }
@@ -96,8 +100,8 @@ impl Collector {
             mem: mem::read(&self.root),
             disks: self.disk.sample(now),
             nets: self.net.sample(now),
-            gpus: Vec::new(),
-            fans: Vec::new(),
+            gpus: self.gpu.sample(now),
+            fans: fans::read(&self.root),
             processes: mock_snapshot().processes,
         }
     }
@@ -142,7 +146,6 @@ pub(crate) fn file_name(path: &Path) -> String {
 }
 
 /// Name des Symlink-Ziels, z. B. xe für device/driver.
-#[allow(dead_code)]
 pub(crate) fn link_name(path: impl AsRef<Path>) -> Option<String> {
     let target = fs::read_link(path).ok()?;
     target.file_name().map(|n| n.to_string_lossy().into_owned())
