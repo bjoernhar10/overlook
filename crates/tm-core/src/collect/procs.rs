@@ -149,6 +149,13 @@ struct Prev {
     io_bytes: Option<u64>,
 }
 
+/// GPU-Nutzung eines Prozesses.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ProcGpu {
+    pub gpu_pct: Option<f32>,
+    pub gpu_mem_bytes: Option<u64>,
+}
+
 pub(crate) struct ProcCollector {
     root: SysRoot,
     options: ProcOptions,
@@ -156,6 +163,7 @@ pub(crate) struct ProcCollector {
     prev_total: Option<u64>,
     prev_at: Option<std::time::Instant>,
     users: Option<HashMap<u32, String>>,
+    gpu: super::drm::DrmTracker,
 }
 
 struct Raw {
@@ -176,6 +184,7 @@ impl ProcCollector {
             prev_total: None,
             prev_at: None,
             users: None,
+            gpu: super::drm::DrmTracker::default(),
         }
     }
 
@@ -184,7 +193,10 @@ impl ProcCollector {
     }
 
     /// Liefert die Prozesse und die GPU-Summen je drm-pdev.
-    pub fn sample(&mut self, now: std::time::Instant) -> Vec<ProcInfo> {
+    pub fn sample(
+        &mut self,
+        now: std::time::Instant,
+    ) -> (Vec<ProcInfo>, HashMap<String, super::drm::GpuTotals>) {
         let total = total_cpu_ticks(&self.root);
         let total_delta = match (total, self.prev_total) {
             (Some(t), Some(p)) => t.saturating_sub(p),
@@ -284,6 +296,9 @@ impl ProcCollector {
             }
         }
 
+        let pids: Vec<i32> = raws.iter().map(|r| r.pid).collect();
+        let (proc_gpu, gpu_totals) = self.gpu.sample(&self.root, &pids, elapsed);
+
         let mut next_prev = HashMap::new();
         let mut out = Vec::new();
         for r in &raws {
@@ -323,6 +338,7 @@ impl ProcCollector {
                     .and_then(|u| u.get(&uid).cloned())
                     .unwrap_or_else(|| uid.to_string())
             });
+            let gpu = proc_gpu.get(&r.pid).copied().unwrap_or_default();
             out.push(ProcInfo {
                 pid: r.pid,
                 ppid: r.stat.ppid,
@@ -334,15 +350,15 @@ impl ProcCollector {
                 mem_bytes: mem_kb * 1024,
                 swap_bytes: r.status.vm_swap_kb.unwrap_or(0) * 1024,
                 disk_bps,
-                gpu_pct: None,
-                gpu_mem_bytes: None,
+                gpu_pct: gpu.gpu_pct,
+                gpu_mem_bytes: gpu.gpu_mem_bytes,
             });
         }
         out.sort_by_key(|p| p.pid);
         self.prev = next_prev;
         self.prev_total = total;
         self.prev_at = Some(now);
-        out
+        (out, gpu_totals)
     }
 }
 

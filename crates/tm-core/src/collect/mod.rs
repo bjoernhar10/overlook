@@ -6,6 +6,7 @@
 
 pub mod cpu;
 pub mod disk;
+pub mod drm;
 pub mod fans;
 pub mod gpu;
 pub mod mem;
@@ -101,8 +102,23 @@ impl Collector {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let gpus = self.gpu.sample(now);
-        let processes = self.procs.sample(now);
+        let mut gpus = self.gpu.sample(now);
+        let (processes, drm_totals) = self.procs.sample(now);
+        // Fallback für GPUs ohne sysfs-Werte (z. B. Intel xe): Summe über alle
+        // DRM-Clients, zugeordnet über drm-pdev.
+        for g in &mut gpus {
+            let Some(pdev) = g.id.strip_prefix("gpu:") else {
+                continue;
+            };
+            if let Some(t) = drm_totals.get(&pdev.to_ascii_lowercase()) {
+                if g.util_pct.is_none() {
+                    g.util_pct = t.util_pct;
+                }
+                if g.vram_used_bytes.is_none() {
+                    g.vram_used_bytes = t.vram_used_bytes;
+                }
+            }
+        }
         Snapshot {
             ts_ms,
             cpu: self.cpu.sample(now),

@@ -114,6 +114,13 @@ fn processes_from_fixture() {
     assert_eq!(get(1400).app_id, None);
     assert_eq!(get(900).app_id, None);
 
+    // Erste GPU-Messung: Speicher ja, Auslastung noch nicht.
+    assert_eq!(host.gpu_pct, None);
+    // Clients 7 und 8, fd 4 ist ein Duplikat von Client 7.
+    assert_eq!(host.gpu_mem_bytes, Some(100 * 1024 * 1024));
+    assert_eq!(get(1100).gpu_pct, None);
+    assert_eq!(get(1100).gpu_mem_bytes, None);
+
     thread::sleep(Duration::from_millis(100));
     // Gesamt-CPU +1000 Ticks; PID 1000 +100 Ticks -> 10 %.
     write(&root, "proc/stat", "cpu  1500 0 700 8300 500 0 0 0 0 0\n");
@@ -127,6 +134,18 @@ fn processes_from_fixture() {
         "proc/1000/io",
         "read_bytes: 3000\nwrite_bytes: 1500\n",
     );
+    // +0,5 s GPU-Zeit in render von Client 7.
+    for fd in ["3", "4"] {
+        let text = fs::read_to_string(root.join(format!("proc/1000/fdinfo/{fd}"))).unwrap();
+        write(
+            &root,
+            &format!("proc/1000/fdinfo/{fd}"),
+            &text.replace(
+                "drm-engine-render:\t1000000000",
+                "drm-engine-render:\t1500000000",
+            ),
+        );
+    }
     // PID 1100 verschwindet, PID 1200 wird durch einen neuen Prozess mit gleicher PID ersetzt.
     fs::remove_dir_all(root.join("proc/1100")).unwrap();
     write(
@@ -139,9 +158,17 @@ fn processes_from_fixture() {
     let host = second.processes.iter().find(|p| p.pid == 1000).unwrap();
     assert!((host.cpu_pct - 10.0).abs() < 0.01, "{}", host.cpu_pct);
     assert!(host.disk_bps > 0);
+    let gpu = host.gpu_pct.expect("GPU-Auslastung nach zweitem Tick");
+    assert!(gpu > 0.0 && gpu <= 100.0, "{gpu}");
     assert!(!second.processes.iter().any(|p| p.pid == 1100));
     let reused = second.processes.iter().find(|p| p.pid == 1200).unwrap();
     assert_eq!(reused.cpu_pct, 0.0);
+
+    // xe ohne sysfs-Auslastung: Fallback aus fdinfo.
+    let gpu = &second.gpus[0];
+    assert_eq!(gpu.id, "gpu:0000:03:00.0");
+    assert!(gpu.util_pct.is_some());
+    assert_eq!(gpu.vram_used_bytes, Some(100 * 1024 * 1024));
 
     fs::remove_dir_all(&root).unwrap();
 }
