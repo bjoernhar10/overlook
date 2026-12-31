@@ -9,11 +9,10 @@ url="https://github.com/bjoernhar10/overlook"
 license=('GPL-3.0-or-later')
 depends=('gtk4' 'libadwaita' 'polkit' 'systemd-libs')
 makedepends=('cargo' 'git')
+options=('!lto')
 source=("${pkgname}::git+${url}.git#tag=v${pkgver}")
 sha256sums=('SKIP')
 
-# Die GTK4-Oberfläche (crates/tm-ui) kommt von Lukas. Für ein vollständiges
-# Paket muss dieses Crate im Workspace enthalten sein.
 _ui_binary=tm-ui
 
 prepare() {
@@ -36,10 +35,18 @@ package() {
     "$pkgdir/usr/share/polkit-1/actions/io.github.bjoernhar10.overlook.policy"
   install -Dm644 packaging/linux/io.github.bjoernhar10.Overlook.desktop \
     "$pkgdir/usr/share/applications/io.github.bjoernhar10.Overlook.desktop"
-  # Icons kommen aus crates/tm-ui (Lukas), packaging/icons/
+  install -Dm644 packaging/linux/io.github.bjoernhar10.Overlook.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/io.github.bjoernhar10.Overlook.metainfo.xml"
   install -Dm644 packaging/icons/io.github.bjoernhar10.Overlook.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.bjoernhar10.Overlook.svg"
   install -Dm644 packaging/icons/io.github.bjoernhar10.Overlook-symbolic.svg \
     "$pkgdir/usr/share/icons/hicolor/symbolic/apps/io.github.bjoernhar10.Overlook-symbolic.svg"
+  for size in 16 24 32 48 64 128 256 512; do
+    png="packaging/icons/hicolor/${size}x${size}/apps/io.github.bjoernhar10.Overlook.png"
+    if [[ -f "$png" ]]; then
+      install -Dm644 "$png" \
+        "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/io.github.bjoernhar10.Overlook.png"
+    fi
+  done
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

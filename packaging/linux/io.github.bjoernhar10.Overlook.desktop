@@ -9,3 +9,4 @@ Exec=overlook
 Icon=io.github.bjoernhar10.Overlook
 Terminal=false
 Categories=System;Monitor;
+StartupWMClass=io.github.bjoernhar10.Overlook
