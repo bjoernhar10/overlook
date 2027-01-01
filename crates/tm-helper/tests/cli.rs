@@ -30,7 +30,7 @@ fn terminates_child() {
 
 #[test]
 fn refuses_kthreadd() {
-    // PID 2 ist kthreadd und wird auch dann verweigert, wenn er nicht sichtbar ist.
+    // PID 2 is kthreadd and is refused even when not visible.
     assert_eq!(code(&["kill", "2", "TERM"]), Some(4));
     assert_eq!(code(&["kill", "2", "KILL"]), Some(4));
 }
@@ -70,4 +70,21 @@ fn read_procs_prints_snapshots_until_stdin_closes() {
             || l.starts_with("io ")
             || l.starts_with("drm-")
     }));
+}
+
+#[test]
+fn renice_validation_and_child_process() {
+    assert_eq!(code(&["renice", "abc", "5"]), Some(3));
+    assert_eq!(code(&["renice", "-5", "5"]), Some(3));
+    assert_eq!(code(&["renice", "100", "abc"]), Some(3));
+    assert_eq!(code(&["renice", "100", "-21"]), Some(3));
+    assert_eq!(code(&["renice", "100", "20"]), Some(3));
+    assert_eq!(code(&["renice", "1", "5"]), Some(4));
+    assert_eq!(code(&["renice", "2", "5"]), Some(4));
+    assert_eq!(code(&["renice", "2147483647", "5"]), Some(5));
+
+    let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+    assert_eq!(code(&["renice", &child.id().to_string(), "10"]), Some(0));
+    let _ = child.kill();
+    let _ = child.wait();
 }

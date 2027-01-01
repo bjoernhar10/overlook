@@ -7,14 +7,13 @@ const FIXTURE: &str = include_str!("../fixtures/snapshot.json");
 
 #[test]
 fn fixture_matches_mock_snapshot() {
-    let fixture: Snapshot =
-        serde_json::from_str(FIXTURE).expect("Fixture ist kein gültiger Snapshot");
+    let fixture: Snapshot = serde_json::from_str(FIXTURE).expect("fixture is not a valid Snapshot");
     let mock = mock_snapshot();
     assert_eq!(fixture, mock);
     assert_eq!(
         FIXTURE,
         serde_json::to_string_pretty(&mock).unwrap() + "\n",
-        "Fixture neu erzeugen: cargo run -q -p tm-cli -- --mock > crates/tm-core/fixtures/snapshot.json"
+        "Regenerate fixture: cargo run -q -p tm-cli -- --mock > crates/tm-core/fixtures/snapshot.json"
     );
 }
 
@@ -86,7 +85,7 @@ fn service_filters() {
     ];
     for (svc, expected) in cases {
         for (filter, want) in filters.iter().zip(expected) {
-            assert_eq!(svc.matches(*filter), want, "{filter:?} für {svc:?}");
+            assert_eq!(svc.matches(*filter), want, "{filter:?} for {svc:?}");
         }
     }
 }
@@ -109,7 +108,7 @@ fn mock_data_is_consistent() {
     for p in &s.processes {
         assert!(
             p.ppid == 0 || pids.contains(&p.ppid),
-            "fehlender Elternprozess für {}",
+            "missing parent process for {}",
             p.pid
         );
     }
@@ -220,4 +219,35 @@ fn service_info_without_kind_defaults_to_service() {
     let info: ServiceInfo = serde_json::from_str(old).unwrap();
     assert_eq!(info.kind, UnitKind::Service);
     assert_eq!(UnitKind::default(), UnitKind::Service);
+}
+
+#[test]
+fn sampler_set_interval_clamps_wakes_and_records_history() {
+    let (sampler, rx) = Sampler::start_mock(Duration::from_secs(5));
+    assert_eq!(sampler.interval(), Duration::from_secs(5));
+
+    // Receive initial sample immediately.
+    let _first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Clamping bounds: < 250 ms clamps to 250 ms, > 10 s clamps to 10 s.
+    sampler.set_interval(Duration::from_secs(30));
+    assert_eq!(sampler.interval(), Sampler::MAX_INTERVAL);
+    sampler.set_interval(Duration::from_millis(50));
+    assert_eq!(sampler.interval(), Sampler::MIN_INTERVAL);
+
+    // Waking from a long sleep (5 s / 10 s) down to 250 ms should deliver the
+    // next sample well under 1.5 s.
+    let started = std::time::Instant::now();
+    let _second = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "set_interval did not wake sleeping sampler promptly"
+    );
+
+    let m1 = sampler.history(HistoryWindow::M1);
+    let m5 = sampler.history(HistoryWindow::M5);
+    let m15 = sampler.history(HistoryWindow::M15);
+    assert!(m1.len() >= 2);
+    assert_eq!(m1.len(), m5.len());
+    assert_eq!(m5.len(), m15.len());
 }

@@ -11,4 +11,5 @@ name = "tm-helper"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2.192"
 nix = { version = "0.32.0", default-features = false, features = ["signal", "process"] }

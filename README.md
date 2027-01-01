@@ -11,7 +11,7 @@ A clean task manager for Linux (Arch Linux, KDE Plasma) with performance views f
 | `crates/tm-helper` | Privileged actions via pkexec/polkit (backend) | Paul |
 | `crates/tm-ui` | GTK4 user interface | Lukas |
 
-The public interface between backend and UI is in `crates/tm-core/src/api.rs`. The UI keeps the history for graphs itself. Values that the hardware or driver does not provide are `None`.
+The public interface between backend and UI is in `crates/tm-core/src/api.rs`. `Sampler::start` keeps a time-based 15-minute ring buffer of device-level samples (`M1`, `M5`, `M15`) and supports runtime-adjustable intervals (`250 ms` to `10 s`). Values that the hardware or driver does not provide are `None`.
 
 The backend provides real measurements, process and systemd data, and performs actions. With `--mock`, `overlook-cli` prints sample data.
 
@@ -89,6 +89,9 @@ The PKGBUILD downloads the repository at tag `v$pkgver` and needs the user inter
 cargo run -p tm-cli -- --mock
 cargo run -p tm-cli -- --services system
 cargo run -p tm-cli -- --services user
+cargo run -p tm-cli -- proc $
+cargo run -p tm-cli -- autostart
+cargo run -p tm-cli -- history --window 5m
 
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings

@@ -1,7 +1,7 @@
 # Maintainer: Overlook contributors
 
 pkgname=overlook
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Overlook: clean task manager for Linux (performance, processes, systemd services)"
 arch=('x86_64' 'aarch64')

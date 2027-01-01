@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           overlook
-Version:        %{?_overlook_version}%{!?_overlook_version:0.1.0}
+Version:        %{?_overlook_version}%{!?_overlook_version:0.2.0}
 Release:        1%{?dist}
 Summary:        Clean task manager for Linux (performance, processes, systemd services)
 

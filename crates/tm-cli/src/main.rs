@@ -1,21 +1,30 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use tm_core::{mock_snapshot, procs, services, ActionError, Sampler, ServiceScope};
+use tm_core::{
+    autostart, mock_snapshot, procs, services, ActionError, HistoryWindow, Sampler, ServiceScope,
+};
 
 const USAGE: &str = "Usage:
-  tm-cli                       Print real measurements as JSON (two samples 1 s apart)
-  tm-cli --mock                Print a sample snapshot as JSON
-  tm-cli --procs               Print the 30 processes with the highest CPU load as JSON
-  tm-cli --term <pid>          End a process with SIGTERM
-  tm-cli --kill <pid>          End a process with SIGKILL
-  tm-cli --services system     Print systemd system services
-  tm-cli --services user       Print systemd user services
-  tm-cli --services system --mock   Print sample services (also --mock --services ...)
-  tm-cli --start <unit> [--user]    Start a service (without --user: system scope)
-  tm-cli --stop <unit> [--user]     Stop a service
-  tm-cli --restart <unit> [--user]  Restart a service
-  tm-cli --help                Print this help";
+  overlook-cli                       Print real measurements as JSON (two samples 1 s apart)
+  overlook-cli --mock                Print a sample snapshot as JSON
+  overlook-cli --procs               Print the 30 processes with the highest CPU load as JSON
+  overlook-cli proc <pid>            Print detailed process metadata and TCP/UDP sockets as JSON
+  overlook-cli renice <pid> <nice>   Change process priority (-20..=19)
+  overlook-cli autostart             List XDG and systemd user autostart entries as JSON
+  overlook-cli autostart enable <id> Enable an autostart entry
+  overlook-cli autostart disable <id> Disable an autostart entry
+  overlook-cli history [--window 1m|5m|15m] [--samples N] [--interval MS]
+                                     Collect device-level history samples and print as JSON
+  overlook-cli --term <pid>          End a process with SIGTERM
+  overlook-cli --kill <pid>          End a process with SIGKILL
+  overlook-cli --services system     Print systemd system services
+  overlook-cli --services user       Print systemd user services
+  overlook-cli --services system --mock   Print sample services (also --mock --services ...)
+  overlook-cli --start <unit> [--user]    Start a service (without --user: system scope)
+  overlook-cli --stop <unit> [--user]     Stop a service
+  overlook-cli --restart <unit> [--user]  Restart a service
+  overlook-cli --help                Print this help";
 
 enum ServiceAction {
     Start,
@@ -27,6 +36,21 @@ enum Output {
     Live,
     Mock,
     Procs,
+    ProcDetails(i32),
+    Renice {
+        pid: i32,
+        nice: i32,
+    },
+    AutostartList,
+    AutostartToggle {
+        id: String,
+        enabled: bool,
+    },
+    History {
+        window: HistoryWindow,
+        samples: usize,
+        interval_ms: u64,
+    },
     Term(i32),
     Kill(i32),
     Services {
@@ -45,6 +69,27 @@ fn parse_pid(s: &str) -> Result<i32, String> {
     s.parse::<i32>().map_err(|_| format!("Invalid PID '{s}'"))
 }
 
+fn parse_nice(s: &str) -> Result<i32, String> {
+    let v = s
+        .parse::<i32>()
+        .map_err(|_| format!("Invalid nice value '{s}'"))?;
+    if !(-20..=19).contains(&v) {
+        return Err("Nice value must be between -20 and 19".into());
+    }
+    Ok(v)
+}
+
+fn parse_window(s: &str) -> Result<HistoryWindow, String> {
+    match s {
+        "1m" | "m1" => Ok(HistoryWindow::M1),
+        "5m" | "m5" => Ok(HistoryWindow::M5),
+        "15m" | "m15" => Ok(HistoryWindow::M15),
+        other => Err(format!(
+            "Unknown window '{other}', expected '1m', '5m', or '15m'"
+        )),
+    }
+}
+
 fn parse_scope(s: &str) -> Result<ServiceScope, String> {
     match s {
         "system" => Ok(ServiceScope::System),
@@ -55,12 +100,75 @@ fn parse_scope(s: &str) -> Result<ServiceScope, String> {
     }
 }
 
+fn parse_history(args: &[&str]) -> Result<Output, String> {
+    let mut window = HistoryWindow::M5;
+    let mut samples: usize = 2;
+    let mut interval_ms: u64 = 500;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--window" => {
+                i += 1;
+                let v = args.get(i).ok_or("--window requires 1m, 5m, or 15m")?;
+                window = parse_window(v)?;
+            }
+            arg if arg.starts_with("--window=") => {
+                window = parse_window(&arg["--window=".len()..])?;
+            }
+            "--samples" => {
+                i += 1;
+                let v = args.get(i).ok_or("--samples requires a positive integer")?;
+                samples = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("Invalid sample count '{v}'"))?;
+            }
+            "--interval" => {
+                i += 1;
+                let v = args.get(i).ok_or("--interval requires milliseconds")?;
+                interval_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid interval '{v}'"))?;
+            }
+            other => return Err(format!("Invalid history argument: {other}")),
+        }
+        i += 1;
+    }
+    Ok(Output::History {
+        window,
+        samples,
+        interval_ms,
+    })
+}
+
 fn parse(args: &[String]) -> Result<Output, String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         [] => return Ok(Output::Live),
         ["--mock"] => return Ok(Output::Mock),
         ["--procs"] => return Ok(Output::Procs),
+        ["proc", pid] => return Ok(Output::ProcDetails(parse_pid(pid)?)),
+        ["renice", pid, nice] => {
+            return Ok(Output::Renice {
+                pid: parse_pid(pid)?,
+                nice: parse_nice(nice)?,
+            });
+        }
+        ["autostart"] => return Ok(Output::AutostartList),
+        ["autostart", "enable", id] => {
+            return Ok(Output::AutostartToggle {
+                id: (*id).to_string(),
+                enabled: true,
+            });
+        }
+        ["autostart", "disable", id] => {
+            return Ok(Output::AutostartToggle {
+                id: (*id).to_string(),
+                enabled: false,
+            });
+        }
+        ["history", rest @ ..] => return parse_history(rest),
         ["--term", pid] => return Ok(Output::Term(parse_pid(pid)?)),
         ["--kill", pid] => return Ok(Output::Kill(parse_pid(pid)?)),
         ["-h"] | ["--help"] => return Ok(Output::Help),
@@ -91,7 +199,7 @@ fn parse(args: &[String]) -> Result<Output, String> {
                 i += 1;
                 let name = args
                     .get(i)
-                    .ok_or_else(|| format!("{flag} braucht einen Unit-Namen"))?;
+                    .ok_or_else(|| format!("{flag} requires a unit name"))?;
                 let kind = match flag {
                     "--start" => ServiceAction::Start,
                     "--stop" => ServiceAction::Stop,
@@ -168,6 +276,42 @@ fn run() -> Result<String, (u8, String)> {
             });
             snapshot.processes.truncate(30);
             serde_json::to_string_pretty(&snapshot.processes)
+        }
+        Output::ProcDetails(pid) => {
+            let details = procs::details(pid).map_err(action_error)?;
+            let sockets = procs::sockets(pid).map_err(action_error)?;
+            let payload = serde_json::json!({
+                "details": details,
+                "sockets": sockets,
+            });
+            serde_json::to_string_pretty(&payload)
+        }
+        Output::Renice { pid, nice } => {
+            procs::set_nice(pid, nice).map_err(action_error)?;
+            return Ok(format!("Set nice value of PID {pid} to {nice}"));
+        }
+        Output::AutostartList => {
+            let list = autostart::list();
+            serde_json::to_string_pretty(&list)
+        }
+        Output::AutostartToggle { id, enabled } => {
+            autostart::set_enabled(&id, enabled).map_err(action_error)?;
+            let verb = if enabled { "enabled" } else { "disabled" };
+            return Ok(format!("Autostart entry {id} {verb}"));
+        }
+        Output::History {
+            window,
+            samples,
+            interval_ms,
+        } => {
+            let (sampler, rx) = Sampler::start(Duration::from_millis(interval_ms));
+            let timeout = Duration::from_secs(15);
+            for _ in 0..samples {
+                rx.recv_timeout(timeout)
+                    .map_err(|e| (1, format!("No measurements received: {e}")))?;
+            }
+            let hist = sampler.history(window);
+            serde_json::to_string_pretty(&hist)
         }
         Output::Term(pid) => {
             procs::terminate(pid).map_err(action_error)?;

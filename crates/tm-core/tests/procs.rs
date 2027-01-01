@@ -229,3 +229,30 @@ fn action_errors() {
     // Nicht existierende PID: größer als jede mögliche PID.
     assert_eq!(procs::terminate(i32::MAX), Err(ActionError::NotFound));
 }
+
+#[test]
+fn set_nice_lowers_priority_and_validates_inputs() {
+    let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = child.id() as i32;
+
+    // Lowering priority (higher nice value) on own process succeeds directly via setpriority.
+    procs::set_nice(pid, 10).unwrap();
+    let d = procs::details(pid).unwrap();
+    assert_eq!(d.nice, 10);
+
+    // Out-of-range nice values and protected PIDs are rejected.
+    assert!(procs::set_nice(pid, -21).is_err());
+    assert!(procs::set_nice(pid, 20).is_err());
+    assert_eq!(
+        procs::set_nice(1, 5),
+        Err(ActionError::Other("refused".into()))
+    );
+    assert_eq!(
+        procs::set_nice(2, 5),
+        Err(ActionError::Other("refused".into()))
+    );
+    assert_eq!(procs::set_nice(i32::MAX, 5), Err(ActionError::NotFound));
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

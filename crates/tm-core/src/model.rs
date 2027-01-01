@@ -271,6 +271,151 @@ impl Snapshot {
     }
 }
 
+/// Time window for [crate::Sampler::history].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryWindow {
+    /// Last 1 minute.
+    M1,
+    /// Last 5 minutes.
+    M5,
+    /// Last 15 minutes.
+    M15,
+}
+
+impl HistoryWindow {
+    /// Duration covered by this window.
+    pub fn duration(self) -> std::time::Duration {
+        match self {
+            HistoryWindow::M1 => std::time::Duration::from_secs(60),
+            HistoryWindow::M5 => std::time::Duration::from_secs(300),
+            HistoryWindow::M15 => std::time::Duration::from_secs(900),
+        }
+    }
+}
+
+/// Device-level snapshot stored in the sampler history ring buffer (without per-process list).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HistorySample {
+    /// Timestamp in milliseconds since Unix epoch (UTC).
+    pub ts_ms: u64,
+    pub cpu: CpuStats,
+    pub mem: MemStats,
+    pub disks: Vec<DiskStats>,
+    pub nets: Vec<NetStats>,
+    pub gpus: Vec<GpuStats>,
+    pub fans: Vec<FanStats>,
+}
+
+impl From<&Snapshot> for HistorySample {
+    fn from(s: &Snapshot) -> Self {
+        Self {
+            ts_ms: s.ts_ms,
+            cpu: s.cpu.clone(),
+            mem: s.mem.clone(),
+            disks: s.disks.clone(),
+            nets: s.nets.clone(),
+            gpus: s.gpus.clone(),
+            fans: s.fans.clone(),
+        }
+    }
+}
+
+/// Detailed metadata for a single process, read on demand from `/proc/<pid>`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcDetails {
+    pub pid: i32,
+    pub ppid: i32,
+    pub name: String,
+    /// Single-character Linux process state from `/proc/<pid>/stat` (e.g. `R`, `S`, `D`, `Z`, `T`).
+    pub state: String,
+    /// Command line arguments split on NUL bytes.
+    #[serde(default)]
+    pub cmdline: Vec<String>,
+    /// Executable path (`/proc/<pid>/exe`), or `None` if unreadable.
+    #[serde(default)]
+    pub exe: Option<std::path::PathBuf>,
+    /// Current working directory (`/proc/<pid>/cwd`), or `None` if unreadable.
+    #[serde(default)]
+    pub cwd: Option<std::path::PathBuf>,
+    pub uid: u32,
+    /// Resolved user name for `uid`, if available.
+    #[serde(default)]
+    pub user: Option<String>,
+    pub threads: u32,
+    /// Number of open file descriptors in `/proc/<pid>/fd`, or `None` if unreadable.
+    #[serde(default)]
+    pub open_fds: Option<usize>,
+    /// Process start time in seconds since Unix epoch (UTC).
+    #[serde(default)]
+    pub start_time_unix: Option<u64>,
+    /// Scheduling nice value (`-20..=19`).
+    pub nice: i32,
+    /// cgroup v2 path from `/proc/<pid>/cgroup`, if present.
+    #[serde(default)]
+    pub cgroup: Option<String>,
+    /// Systemd unit name extracted from the cgroup path, if any.
+    #[serde(default)]
+    pub unit: Option<String>,
+}
+
+/// Transport protocol of a process socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SocketProto {
+    Tcp,
+    Tcp6,
+    Udp,
+    Udp6,
+}
+
+/// A TCP or UDP socket owned by a process.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcSocket {
+    pub proto: SocketProto,
+    /// Local address and port, e.g. `192.0.2.10:443` or `[2001:db8::1]:8080`.
+    pub local_addr: String,
+    /// Remote address and port.
+    pub remote_addr: String,
+    /// Decoded Linux socket state, e.g. `ESTABLISHED`, `LISTEN`, `CLOSE`.
+    pub state: String,
+    pub inode: u64,
+}
+
+/// Source of an autostart entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartSource {
+    XdgUser,
+    XdgSystem,
+    SystemdUser,
+}
+
+/// An autostart application or user service.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutostartEntry {
+    /// Stable identifier: `xdg:<filename.desktop>` or `systemd-user:<unit>`.
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub exec: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    pub source: AutostartSource,
+    pub enabled: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub only_show_in: Vec<String>,
+    #[serde(default)]
+    pub not_show_in: Vec<String>,
+    /// Effective file path for XDG entries (user override if present, otherwise system file).
+    #[serde(default)]
+    pub path: Option<std::path::PathBuf>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
