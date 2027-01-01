@@ -108,7 +108,8 @@ impl Collector {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let mut gpus = self.gpu.sample(now);
-        let (mut processes, drm_totals) = self.procs.sample(now);
+        let scan_drm = !gpus.is_empty() || !self.root.is_system();
+        let (mut processes, drm_totals) = self.procs.sample(now, scan_drm);
         // Merge per-process NVIDIA metrics from NVML when present.
         if !self.gpu.nvml_procs.is_empty() {
             for p in &mut processes {
@@ -175,6 +176,17 @@ impl Default for Collector {
 }
 
 // ---- Gemeinsame Hilfsfunktionen -------------------------------------------------
+
+/// Reads a UTF-8 file into a reusable buffer, avoiding per-call allocations.
+/// Returns `true` if the file was read successfully.
+pub(crate) fn read_to_buf(path: impl AsRef<Path>, buf: &mut String) -> bool {
+    use std::io::Read;
+    buf.clear();
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    f.read_to_string(buf).is_ok()
+}
 
 pub(crate) fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(path)
