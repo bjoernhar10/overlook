@@ -128,6 +128,9 @@ impl Collector {
         // - per engine class from DRM fdinfo clients, matched by drm-pdev
         // The device value is never derived as 0 from empty client data.
         for g in &mut gpus {
+            if g.suspended {
+                continue;
+            }
             let Some(pdev) = g.id.strip_prefix("gpu:") else {
                 continue;
             };

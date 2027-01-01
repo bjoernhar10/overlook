@@ -378,3 +378,48 @@ fn multi_gpu_stable_pci_ids_sorted() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn runtime_suspended_gpu_is_skipped_and_never_populated() {
+    let root = tmp_root("runtime-suspend");
+
+    // Card 0: runtime-suspended amdgpu dGPU (has sysfs metrics that must NOT be read)
+    let (_, dev0) = add_drm_card(&root, "card0", "0000:03:00.0", "0x1002", "0x7590", "amdgpu");
+    fs::write(dev0.join("gpu_busy_percent"), "88\n").unwrap();
+    fs::write(dev0.join("mem_info_vram_used"), "1073741824\n").unwrap();
+    fs::write(dev0.join("mem_info_vram_total"), "17179869184\n").unwrap();
+    let hw0 = dev0.join("hwmon/hwmon1");
+    fs::create_dir_all(&hw0).unwrap();
+    fs::write(hw0.join("temp1_input"), "55000\n").unwrap();
+    fs::write(hw0.join("power1_average"), "45000000\n").unwrap();
+    let pci_pm0 = root.join("sys/bus/pci/devices/0000:03:00.0/power");
+    fs::create_dir_all(&pci_pm0).unwrap();
+    fs::write(pci_pm0.join("runtime_status"), "suspended\n").unwrap();
+
+    // Card 1: active Intel iGPU
+    let (_, dev1) = add_drm_card(&root, "card1", "0000:00:02.0", "0x8086", "0x56a0", "i915");
+    fs::write(dev1.join("lmem_total_bytes"), "4294967296\n").unwrap();
+    let pci_pm1 = root.join("sys/bus/pci/devices/0000:00:02.0/power");
+    fs::create_dir_all(&pci_pm1).unwrap();
+    fs::write(pci_pm1.join("runtime_status"), "active\n").unwrap();
+
+    let mut c = Collector::with_root(SysRoot::from_root(&root));
+    let s = c.sample();
+    assert_eq!(s.gpus.len(), 2);
+
+    let igpu = s.gpus.iter().find(|g| g.id == "gpu:0000:00:02.0").unwrap();
+    assert!(!igpu.suspended);
+    assert_eq!(igpu.vram_total_bytes, Some(4294967296));
+
+    let dgpu = s.gpus.iter().find(|g| g.id == "gpu:0000:03:00.0").unwrap();
+    assert!(dgpu.suspended);
+    assert_eq!(dgpu.util_pct, None);
+    assert_eq!(dgpu.vram_used_bytes, None);
+    assert_eq!(dgpu.vram_total_bytes, None);
+    assert_eq!(dgpu.clock_mhz, None);
+    assert_eq!(dgpu.temp_c, None);
+    assert_eq!(dgpu.power_w, None);
+    assert_eq!(dgpu.engines, None);
+
+    let _ = fs::remove_dir_all(&root);
+}

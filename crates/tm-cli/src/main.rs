@@ -614,6 +614,7 @@ fn run_bench(ticks: usize, n_procs: usize, live: bool) -> Result<serde_json::Val
         let _ = collector.sample();
     }
 
+    let rss_start_kib = self_rss_kib();
     let cpu_before = self_cpu_secs();
     let mut times_ms = Vec::with_capacity(ticks);
     let mut last_procs = 0usize;
@@ -654,6 +655,8 @@ fn run_bench(ticks: usize, n_procs: usize, live: bool) -> Result<serde_json::Val
         "max_ms": (max_ms * 1000.0).round() / 1000.0,
         "cpu_pct_at_1s": (cpu_pct_at_1s * 1000.0).round() / 1000.0,
         "rss_kib": rss_kib,
+        "rss_start_kib": rss_start_kib,
+        "rss_delta_kib": rss_kib as i64 - rss_start_kib as i64,
     }))
 }
 

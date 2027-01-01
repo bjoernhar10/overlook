@@ -139,6 +139,14 @@ pub struct GpuStats {
     /// GPU fan speed in percent (NVIDIA NVML, hwmon `pwm1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_pct: Option<f32>,
+    /// True when the GPU is runtime-suspended (PCI `power/runtime_status` != `"active"`).
+    /// When true, all telemetry fields are left `None` to avoid waking the dGPU.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub suspended: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// GPU engine class.

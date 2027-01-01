@@ -597,6 +597,10 @@ pub fn app_id_from_cgroup(cgroup: &str) -> Option<String> {
     None
 }
 
+const KNOWN_LAUNCHERS: &[&str] = &[
+    "gnome", "kde", "plasma", "xdg", "cinnamon", "xfce", "mate", "hyprland", "sway",
+];
+
 fn app_id_from_unit(unit: &str) -> Option<String> {
     let unit = unescape_unit(unit);
     if let Some(rest) = unit.strip_prefix("snap.") {
@@ -616,10 +620,72 @@ fn app_id_from_unit(unit: &str) -> Option<String> {
     let rest = rest
         .strip_suffix(".scope")
         .or_else(|| rest.strip_suffix(".service"))?;
-    let (head, _random) = rest.rsplit_once('-')?;
+
+    // Systemd template instances: app-<name>@<instance>.service or app-<launcher>-<id>@<id>.service
+    let head = if let Some((before_at, _inst)) = rest.split_once('@') {
+        before_at
+    } else if let Some((before_rand, _rand)) = rest.rsplit_once('-') {
+        before_rand
+    } else {
+        rest
+    };
+
     if let Some(flatpak) = head.strip_prefix("flatpak-") {
         return (!flatpak.is_empty()).then(|| flatpak.to_string());
     }
-    let (_launcher, app) = head.split_once('-')?;
-    (!app.is_empty()).then(|| app.to_string())
+    if let Some((prefix, app)) = head.split_once('-') {
+        if KNOWN_LAUNCHERS
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(prefix))
+            && !app.is_empty()
+        {
+            return Some(app.to_string());
+        }
+    }
+    (!head.is_empty()).then(|| head.to_string())
+}
+
+#[cfg(test)]
+mod cgroup_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_flatpak_snap_kde_gnome_and_template_app_ids() {
+        assert_eq!(
+            app_id_from_cgroup(
+                "0::/user.slice/app.slice/app-flatpak-org.mozilla.firefox-12345.scope"
+            ),
+            Some("org.mozilla.firefox".into())
+        );
+        assert_eq!(
+            app_id_from_cgroup(
+                "0::/user.slice/app.slice/app-flatpak-com.visualstudio.code@123.service"
+            ),
+            Some("com.visualstudio.code".into())
+        );
+        assert_eq!(
+            app_id_from_cgroup("0::/user.slice/snap.firefox.firefox.6f2a1b3c-1234.scope"),
+            Some("snap.firefox.firefox".into())
+        );
+        assert_eq!(
+            app_id_from_cgroup("0::/user.slice/app.slice/app-gnome-org.gnome.Terminal-999.scope"),
+            Some("org.gnome.Terminal".into())
+        );
+        assert_eq!(
+            app_id_from_cgroup("0::/user.slice/app.slice/app-kde-org.kde.konsole-42.scope"),
+            Some("org.kde.konsole".into())
+        );
+        assert_eq!(
+            app_id_from_cgroup("0::/user.slice/app.slice/app-firefox@autostart.service"),
+            Some("firefox".into())
+        );
+        assert_eq!(
+            app_id_from_cgroup("0::/user.slice/app.slice/app-org.kde.dolphin@1234.service"),
+            Some("org.kde.dolphin".into())
+        );
+        assert_eq!(
+            app_id_from_cgroup("0::/user.slice/app.slice/app-org.mozilla.firefox-8888.scope"),
+            Some("org.mozilla.firefox".into())
+        );
+    }
 }

@@ -99,6 +99,7 @@ pub fn mock_snapshot() -> Snapshot {
             gtt_total_bytes: None,
             fan_rpm: None,
             fan_pct: None,
+            suspended: false,
         }],
         fans: vec![FanStats {
             id: "fan:hwmon2/fan1".into(),
