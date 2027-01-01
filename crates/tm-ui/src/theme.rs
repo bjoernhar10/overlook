@@ -51,8 +51,13 @@ pub struct Palette {
     pub subtext: &'static str,
     pub muted: &'static str,
     pub focus: &'static str,
+    /// Switches, checkboxes and progress.
+    pub accent: &'static str,
+    /// Switch knob / checkbox mark.
+    pub accent_fg: &'static str,
     pub hover_rgba: &'static str,
     pub row_sep_rgba: &'static str,
+    pub border_rgba: &'static str,
     pub select_rgba: &'static str,
     pub header_accent: &'static str,
     pub header_tint_rgba: &'static str,
@@ -76,6 +81,7 @@ pub struct Palette {
     pub fan_border_rgba: &'static str,
     // Cairo RGB values
     pub panel_rgb: Rgb,
+    pub text_rgb: Rgb,
     pub axis_rgb: Rgb,
     pub grid_rgba: (f64, f64, f64, f64),
     pub cpu_rgb: Rgb,
@@ -99,21 +105,24 @@ const MOCHA: Palette = Palette {
     subtext: "#a6adc8",
     muted: "#9399b2",
     focus: "#89b4fa",
+    accent: "#89b4fa",
+    accent_fg: "#1e1e2e",
     hover_rgba: "rgba(205, 214, 244, 0.05)",
     row_sep_rgba: "rgba(205, 214, 244, 0.05)",
-    select_rgba: "rgba(180, 190, 254, 0.14)",
+    border_rgba: "rgba(205, 214, 244, 0.08)",
+    select_rgba: "rgba(137, 180, 250, 0.16)",
     header_accent: "#b4befe",
     header_tint_rgba: "rgba(180, 190, 254, 0.05)",
     running: "#a6e3a1",
     failed: "#f38ba8",
     danger_border_rgba: "rgba(243, 139, 168, 0.35)",
     danger_hover_rgba: "rgba(243, 139, 168, 0.14)",
-    cpu_hex: "#89b4fa",
-    mem_hex: "#b4befe",
-    disk_hex: "#a6e3a1",
-    net_hex: "#cba6f7",
-    gpu_hex: "#fab387",
-    fan_hex: "#94e2d5",
+    cpu_hex: "#8cade8",
+    mem_hex: "#acb5eb",
+    disk_hex: "#a1d0a5",
+    net_hex: "#bda3e6",
+    gpu_hex: "#e0ac92",
+    fan_hex: "#94d0cc",
     cpu_border_rgba: "rgba(137, 180, 250, 0.24)",
     mem_border_rgba: "rgba(180, 190, 254, 0.24)",
     disk_border_rgba: "rgba(166, 227, 161, 0.24)",
@@ -121,17 +130,18 @@ const MOCHA: Palette = Palette {
     gpu_border_rgba: "rgba(250, 179, 135, 0.24)",
     fan_border_rgba: "rgba(148, 226, 213, 0.24)",
     panel_rgb: rgb(0x181825),
+    text_rgb: rgb(0xcdd6f4),
     axis_rgb: rgb(0x9399b2),
-    grid_rgba: (0.804, 0.839, 0.957, 0.08),
-    cpu_rgb: rgb(0x89b4fa),
-    mem_rgb: rgb(0xb4befe),
-    disk_rgb: rgb(0xa6e3a1),
-    disk_alt_rgb: rgb(0x94e2d5),
-    net_rgb: rgb(0xcba6f7),
-    net_alt_rgb: rgb(0xf5c2e7),
-    gpu_rgb: rgb(0xfab387),
-    gpu_alt_rgb: rgb(0xf9e2af),
-    fan_rgb: rgb(0x94e2d5),
+    grid_rgba: (0.804, 0.839, 0.957, 0.06),
+    cpu_rgb: rgb(0x8cade8),
+    mem_rgb: rgb(0xacb5eb),
+    disk_rgb: rgb(0xa1d0a5),
+    disk_alt_rgb: rgb(0x94d0cc),
+    net_rgb: rgb(0xbda3e6),
+    net_alt_rgb: rgb(0xdcb8da),
+    gpu_rgb: rgb(0xe0ac92),
+    gpu_alt_rgb: rgb(0xe0d0b0),
+    fan_rgb: rgb(0x94d0cc),
 };
 
 const GRAY: Palette = Palette {
@@ -142,11 +152,14 @@ const GRAY: Palette = Palette {
     surface2: "#4b4b52",
     text: "#e4e4e7",
     subtext: "#a1a1aa",
-    muted: "#7c7c86",
+    muted: "#94949d",
     focus: "#a1a1aa",
+    accent: "#a1a1aa",
+    accent_fg: "#18181a",
     hover_rgba: "rgba(228, 228, 231, 0.05)",
     row_sep_rgba: "rgba(228, 228, 231, 0.05)",
-    select_rgba: "rgba(228, 228, 231, 0.11)",
+    border_rgba: "rgba(228, 228, 231, 0.08)",
+    select_rgba: "rgba(228, 228, 231, 0.10)",
     header_accent: "#7c7c86",
     header_tint_rgba: "rgba(228, 228, 231, 0.03)",
     running: "#8eb093",
@@ -167,8 +180,9 @@ const GRAY: Palette = Palette {
     gpu_border_rgba: "rgba(189, 156, 136, 0.24)",
     fan_border_rgba: "rgba(134, 168, 171, 0.24)",
     panel_rgb: rgb(0x131315),
-    axis_rgb: rgb(0x7c7c86),
-    grid_rgba: (0.894, 0.894, 0.906, 0.07),
+    text_rgb: rgb(0xe4e4e7),
+    axis_rgb: rgb(0x94949d),
+    grid_rgba: (0.894, 0.894, 0.906, 0.06),
     cpu_rgb: rgb(0x8ca4be),
     mem_rgb: rgb(0x9e9bbc),
     disk_rgb: rgb(0x8eab92),
@@ -180,6 +194,55 @@ const GRAY: Palette = Palette {
     fan_rgb: rgb(0x86a8ab),
 };
 
+const LATTE: Palette = Palette {
+    base: "#eff1f5",
+    mantle: "#e6e9ef",
+    surface0: "#ccd0da",
+    surface1: "#bcc0cc",
+    surface2: "#acb0be",
+    text: "#4c4f69",
+    subtext: "#5c5f77",
+    muted: "#62657c",
+    focus: "#1e66f5",
+    accent: "#1e66f5",
+    accent_fg: "#ffffff",
+    hover_rgba: "rgba(76, 79, 105, 0.06)",
+    row_sep_rgba: "rgba(76, 79, 105, 0.08)",
+    border_rgba: "rgba(76, 79, 105, 0.12)",
+    select_rgba: "rgba(30, 102, 245, 0.12)",
+    header_accent: "#5c5f77",
+    header_tint_rgba: "rgba(76, 79, 105, 0.03)",
+    running: "#2b7320",
+    failed: "#c0103a",
+    danger_border_rgba: "rgba(192, 16, 58, 0.35)",
+    danger_hover_rgba: "rgba(192, 16, 58, 0.10)",
+    cpu_hex: "#2260dc",
+    mem_hex: "#5762a6",
+    disk_hex: "#3e733c",
+    net_hex: "#8439e7",
+    gpu_hex: "#9d502e",
+    fan_hex: "#26707c",
+    cpu_border_rgba: "rgba(34, 96, 220, 0.24)",
+    mem_border_rgba: "rgba(87, 98, 166, 0.24)",
+    disk_border_rgba: "rgba(62, 115, 60, 0.24)",
+    net_border_rgba: "rgba(132, 57, 231, 0.24)",
+    gpu_border_rgba: "rgba(157, 80, 46, 0.24)",
+    fan_border_rgba: "rgba(38, 112, 124, 0.24)",
+    panel_rgb: rgb(0xe6e9ef),
+    text_rgb: rgb(0x4c4f69),
+    axis_rgb: rgb(0x62657c),
+    grid_rgba: (0.298, 0.310, 0.412, 0.08),
+    cpu_rgb: rgb(0x2260dc),
+    mem_rgb: rgb(0x5762a6),
+    disk_rgb: rgb(0x3e733c),
+    disk_alt_rgb: rgb(0x26707c),
+    net_rgb: rgb(0x8439e7),
+    net_alt_rgb: rgb(0x8a5687),
+    gpu_rgb: rgb(0x9d502e),
+    gpu_alt_rgb: rgb(0x856139),
+    fan_rgb: rgb(0x26707c),
+};
+
 thread_local! {
     static ACTIVE_THEME: Cell<ThemeKind> = const { Cell::new(ThemeKind::Mocha) };
     static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
@@ -189,6 +252,9 @@ pub fn palette(theme: ThemeKind) -> Palette {
     match theme {
         ThemeKind::Mocha => MOCHA,
         ThemeKind::Gray => GRAY,
+        ThemeKind::Latte => LATTE,
+        // Resolved before applying; fall back to Mocha.
+        ThemeKind::System => MOCHA,
     }
 }
 
@@ -267,8 +333,11 @@ pub fn css_for(theme: ThemeKind) -> String {
         ("@c-subtext", p.subtext),
         ("@c-muted", p.muted),
         ("@c-focus", p.focus),
+        ("@c-accent", p.accent),
+        ("@c-on-accent", p.accent_fg),
         ("@c-hover", p.hover_rgba),
         ("@c-row-sep", p.row_sep_rgba),
+        ("@c-border", p.border_rgba),
         ("@c-select", p.select_rgba),
         ("@c-header-accent", p.header_accent),
         ("@c-header-tint", p.header_tint_rgba),
@@ -406,6 +475,38 @@ pub fn bind_tooltip(label: &gtk::Label) {
         tooltip.set_text(Some(&text));
         true
     });
+}
+
+/// Resolves "Follow system": dark system -> last dark theme (Mocha/Gray), light -> Latte.
+pub fn resolve(theme: ThemeKind, last_dark: ThemeKind) -> ThemeKind {
+    match theme {
+        ThemeKind::System => {
+            if adw::StyleManager::default().is_dark() {
+                if last_dark == ThemeKind::Gray {
+                    ThemeKind::Gray
+                } else {
+                    ThemeKind::Mocha
+                }
+            } else {
+                ThemeKind::Latte
+            }
+        }
+        other => other,
+    }
+}
+
+/// Applies a theme choice, including "Follow system", and matches the libadwaita
+/// color scheme so built-in widgets follow the palette.
+pub fn apply_choice(theme: ThemeKind, last_dark: ThemeKind) -> ThemeKind {
+    let style = adw::StyleManager::default();
+    style.set_color_scheme(match theme {
+        ThemeKind::System => adw::ColorScheme::Default,
+        ThemeKind::Latte => adw::ColorScheme::ForceLight,
+        _ => adw::ColorScheme::ForceDark,
+    });
+    let resolved = resolve(theme, last_dark);
+    apply(resolved);
+    resolved
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Performance devices derived from a Snapshot for the sidebar and detail view.
 
-use tm_core::{DiskKind, EngineClass, GpuVendor, NetKind, Snapshot};
+use tm_core::{DiskKind, EngineClass, GpuVendor, HistorySample, NetKind, Snapshot};
 
 use crate::format::{self, UnitPrefs, NA};
 use crate::graph::{self, Rgb, Scale};
@@ -24,6 +24,7 @@ pub struct ViewOpts {
     pub window: GraphWindow,
     pub interval: UpdateInterval,
     pub units: UnitPrefs,
+    pub sparklines: bool,
 }
 
 impl Default for ViewOpts {
@@ -33,6 +34,7 @@ impl Default for ViewOpts {
             window: GraphWindow::Min1,
             interval: UpdateInterval::Sec1,
             units: UnitPrefs::default(),
+            sparklines: true,
         }
     }
 }
@@ -74,6 +76,10 @@ pub struct Fact {
 pub struct EngineRow {
     pub label: String,
     pub pct: f32,
+    /// Engine history in the selected window (same time base as the main graph).
+    pub values: Vec<Option<f64>>,
+    pub capacity: usize,
+    pub color: Rgb,
 }
 
 #[derive(Clone)]
@@ -210,45 +216,69 @@ fn opt_net_rate(v: Option<u64>, unit: NetUnit) -> String {
 
 /// Records all snapshot metrics into the 15-minute history store.
 /// Network rates are stored in raw bytes/s so switching bit/byte units works live.
+#[cfg(test)]
 pub fn record(h: &mut HistoryStore, s: &Snapshot) {
-    h.push(&s.cpu.id, "total", opt_f32(s.cpu.total_pct));
+    record_sample(h, &HistorySample::from(s));
+}
+
+/// Rebuilds the device history from backend samples.
+pub fn load_history(h: &mut HistoryStore, samples: &[HistorySample]) {
+    h.load(samples, record_sample);
+}
+
+/// Records one backend history sample.
+pub fn record_sample(h: &mut HistoryStore, s: &HistorySample) {
+    let ts = s.ts_ms;
+    h.push_at(&s.cpu.id, "total", ts, opt_f32(s.cpu.total_pct));
     for (i, c) in s.cpu.per_core_pct.iter().enumerate() {
-        h.push(&s.cpu.id, &format!("core{i}"), opt_f32(*c));
+        h.push_at(&s.cpu.id, &format!("core{i}"), ts, opt_f32(*c));
     }
     let mem_pct = if s.mem.total_bytes > 0 {
         Some(s.mem.used_bytes as f64 / s.mem.total_bytes as f64 * 100.0)
     } else {
         None
     };
-    h.push(&s.mem.id, "used", mem_pct);
+    h.push_at(&s.mem.id, "used", ts, mem_pct);
     let swap_pct = if s.mem.swap_total_bytes > 0 {
         Some(s.mem.swap_used_bytes as f64 / s.mem.swap_total_bytes as f64 * 100.0)
     } else {
         None
     };
-    h.push(&s.mem.id, "swap", swap_pct);
+    h.push_at(&s.mem.id, "swap", ts, swap_pct);
     for d in &s.disks {
-        h.push(&d.id, "busy", opt_f32(d.busy_pct));
-        h.push(&d.id, "read", d.read_bps.map(|v| v as f64));
-        h.push(&d.id, "write", d.write_bps.map(|v| v as f64));
+        h.push_at(&d.id, "busy", ts, opt_f32(d.busy_pct));
+        h.push_at(&d.id, "read", ts, d.read_bps.map(|v| v as f64));
+        h.push_at(&d.id, "write", ts, d.write_bps.map(|v| v as f64));
     }
     for n in &s.nets {
-        h.push(&n.id, "rx", n.rx_bps.map(|v| v as f64));
-        h.push(&n.id, "tx", n.tx_bps.map(|v| v as f64));
+        h.push_at(&n.id, "rx", ts, n.rx_bps.map(|v| v as f64));
+        h.push_at(&n.id, "tx", ts, n.tx_bps.map(|v| v as f64));
     }
     for g in &s.gpus {
-        h.push(&g.id, "util", opt_f32(g.util_pct));
-        h.push(&g.id, "enc", opt_f32(g.enc_pct));
-        h.push(&g.id, "dec", opt_f32(g.dec_pct));
+        // A runtime-suspended GPU has no telemetry; record gaps, not values.
+        if g.suspended {
+            for m in ["util", "enc", "dec", "vram", "vram_used"] {
+                h.push_at(&g.id, m, ts, None);
+            }
+            continue;
+        }
+        h.push_at(&g.id, "util", ts, opt_f32(g.util_pct));
+        h.push_at(&g.id, "enc", ts, opt_f32(g.enc_pct));
+        h.push_at(&g.id, "dec", ts, opt_f32(g.dec_pct));
         let vram = match (g.vram_used_bytes, g.vram_total_bytes) {
             (Some(u), Some(t)) if t > 0 => Some(u as f64 / t as f64 * 100.0),
             _ => None,
         };
-        h.push(&g.id, "vram", vram);
-        h.push(&g.id, "vram_used", g.vram_used_bytes.map(|u| u as f64));
+        h.push_at(&g.id, "vram", ts, vram);
+        h.push_at(&g.id, "vram_used", ts, g.vram_used_bytes.map(|u| u as f64));
+        if let Some(list) = &g.engines {
+            for (i, e) in list.iter().enumerate() {
+                h.push_at(&g.id, &format!("engine{i}"), ts, opt_f32(Some(e.util_pct)));
+            }
+        }
     }
     for fan in &s.fans {
-        h.push(&fan.id, "rpm", fan.rpm.map(f64::from));
+        h.push_at(&fan.id, "rpm", ts, fan.rpm.map(f64::from));
     }
 }
 
@@ -256,6 +286,7 @@ pub fn record(h: &mut HistoryStore, s: &Snapshot) {
 pub fn devices(s: &Snapshot, h: &HistoryStore, opts: ViewOpts) -> Vec<Device> {
     let mut out = Vec::new();
     let spark_slots = history::window_capacity(GraphWindow::Min1, opts.interval);
+    let spark_of = |id: &str, metric: &str| h.values_window(id, metric, GraphWindow::Min1);
     let net_floor = match opts.units.net {
         NetUnit::Bits => 12_500.0, // 100 Kbit/s
         NetUnit::Bytes => 10_000.0,
@@ -268,7 +299,7 @@ pub fn devices(s: &Snapshot, h: &HistoryStore, opts: ViewOpts) -> Vec<Device> {
         title: "CPU".into(),
         subtitle: short_cpu(&s.cpu.model),
         value: format::opt_percent_whole(s.cpu.total_pct),
-        spark: h.values_n(&s.cpu.id, "total", spark_slots),
+        spark: spark_of(&s.cpu.id, "total"),
         spark_scale: Scale::Fixed(100.0),
         spark_capacity: spark_slots,
         color: theme::device_accent(opts.theme, DeviceKind::Cpu),
@@ -294,7 +325,7 @@ pub fn devices(s: &Snapshot, h: &HistoryStore, opts: ViewOpts) -> Vec<Device> {
             NA.into()
         },
         value: format::opt_percent_whole(mem_pct),
-        spark: h.values_n(&s.mem.id, "used", spark_slots),
+        spark: spark_of(&s.mem.id, "used"),
         spark_scale: Scale::Fixed(100.0),
         spark_capacity: spark_slots,
         color: theme::device_accent(opts.theme, DeviceKind::Mem),
@@ -308,7 +339,7 @@ pub fn devices(s: &Snapshot, h: &HistoryStore, opts: ViewOpts) -> Vec<Device> {
             subtitle: d.model.clone(),
             help: Some(format!("{} · {}", disk_kind(d.kind), d.model)),
             value: format::opt_percent_whole(d.busy_pct),
-            spark: h.values_n(&d.id, "busy", spark_slots),
+            spark: spark_of(&d.id, "busy"),
             spark_scale: Scale::Fixed(100.0),
             spark_capacity: spark_slots,
             color: theme::device_accent(opts.theme, DeviceKind::Disk),
@@ -316,8 +347,8 @@ pub fn devices(s: &Snapshot, h: &HistoryStore, opts: ViewOpts) -> Vec<Device> {
     }
 
     for n in &s.nets {
-        let rx = h.values_n(&n.id, "rx", spark_slots);
-        let tx = h.values_n(&n.id, "tx", spark_slots);
+        let rx = spark_of(&n.id, "rx");
+        let tx = spark_of(&n.id, "tx");
         let total = opt_sum_u64(n.rx_bps, n.tx_bps);
         out.push(Device {
             id: n.id.clone(),
@@ -344,8 +375,12 @@ pub fn devices(s: &Snapshot, h: &HistoryStore, opts: ViewOpts) -> Vec<Device> {
             title: "GPU".into(),
             subtitle: g.name.clone(),
             help: None,
-            value: format::opt_percent_whole(g.util_pct),
-            spark: h.values_n(&g.id, "util", spark_slots),
+            value: if g.suspended {
+                "Suspended".into()
+            } else {
+                format::opt_percent_whole(g.util_pct)
+            },
+            spark: spark_of(&g.id, "util"),
             spark_scale: Scale::Fixed(100.0),
             spark_capacity: spark_slots,
             color: theme::device_accent(opts.theme, DeviceKind::Gpu),
@@ -360,7 +395,7 @@ pub fn devices(s: &Snapshot, h: &HistoryStore, opts: ViewOpts) -> Vec<Device> {
             subtitle: "Fan".into(),
             help: None,
             value: format::rpm(fan.rpm),
-            spark: h.values_n(&fan.id, "rpm", spark_slots),
+            spark: spark_of(&fan.id, "rpm"),
             spark_scale: Scale::Auto { floor: 2000.0 },
             spark_capacity: spark_slots,
             color: theme::device_accent(opts.theme, DeviceKind::Fan),
@@ -380,6 +415,7 @@ fn fact(label: &str, value: String) -> Fact {
 pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Option<Detail> {
     let pal = theme::palette(opts.theme);
     let slots = history::window_capacity(opts.window, opts.interval);
+    let win_of = |metric: &str| h.values_window(id, metric, opts.window);
     let x_labels = opts.window.axis_labels();
     let net_floor = match opts.units.net {
         NetUnit::Bits => 12_500.0,
@@ -389,7 +425,7 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
     if s.cpu.id == id {
         let accent = theme::device_accent(opts.theme, DeviceKind::Cpu);
         let cores = (0..s.cpu.per_core_pct.len())
-            .map(|i| h.values_n(id, &format!("core{i}"), slots))
+            .map(|i| win_of(&format!("core{i}")))
             .collect();
         let util = format::opt_percent_detail(s.cpu.total_pct);
         return Some(Detail {
@@ -401,12 +437,7 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 title: "Utilization".into(),
                 tooltip: None,
                 legend: vec![],
-                series: vec![series(
-                    "Total",
-                    accent,
-                    h.values_n(id, "total", slots),
-                    true,
-                )],
+                series: vec![series("Total", accent, win_of("total"), true)],
                 scale: Scale::Fixed(100.0),
                 y_label: pct_label,
                 capacity: slots,
@@ -440,7 +471,7 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 format::bytes_with(s.mem.swap_total_bytes, opts.units.mem)
             )
         } else {
-            NA.to_owned()
+            "Not configured".to_owned()
         };
         return Some(Detail {
             kind: DeviceKind::Mem,
@@ -458,7 +489,7 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 title: "Usage".into(),
                 tooltip: None,
                 legend: vec![],
-                series: vec![series("Used", accent, h.values_n(id, "used", slots), true)],
+                series: vec![series("Used", accent, win_of("used"), true)],
                 scale: Scale::Fixed(100.0),
                 y_label: pct_label,
                 capacity: slots,
@@ -468,12 +499,7 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 title: "Swap".into(),
                 tooltip: None,
                 legend: vec![],
-                series: vec![series(
-                    "Swap",
-                    pal.net_alt_rgb,
-                    h.values_n(id, "swap", slots),
-                    true,
-                )],
+                series: vec![series("Swap", pal.net_alt_rgb, win_of("swap"), true)],
                 scale: Scale::Fixed(100.0),
                 y_label: pct_label,
                 capacity: slots,
@@ -510,12 +536,7 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 title: "Active time".into(),
                 tooltip: None,
                 legend: vec![],
-                series: vec![series(
-                    "Active",
-                    accent,
-                    h.values_n(id, "busy", slots),
-                    true,
-                )],
+                series: vec![series("Active", accent, win_of("busy"), true)],
                 scale: Scale::Fixed(100.0),
                 y_label: pct_label,
                 capacity: slots,
@@ -526,13 +547,8 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 tooltip: None,
                 legend: vec![("Read".into(), accent), ("Write".into(), pal.disk_alt_rgb)],
                 series: vec![
-                    series("Read", accent, h.values_n(id, "read", slots), true),
-                    series(
-                        "Write",
-                        pal.disk_alt_rgb,
-                        h.values_n(id, "write", slots),
-                        false,
-                    ),
+                    series("Read", accent, win_of("read"), true),
+                    series("Write", pal.disk_alt_rgb, win_of("write"), false),
                 ],
                 scale: Scale::Auto { floor: 1_000_000.0 },
                 y_label: disk_rate_label,
@@ -569,8 +585,8 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 tooltip: None,
                 legend: vec![("Receive".into(), accent), ("Send".into(), pal.net_alt_rgb)],
                 series: vec![
-                    series("Receive", accent, h.values_n(id, "rx", slots), true),
-                    series("Send", pal.net_alt_rgb, h.values_n(id, "tx", slots), false),
+                    series("Receive", accent, win_of("rx"), true),
+                    series("Send", pal.net_alt_rgb, win_of("tx"), false),
                 ],
                 scale: Scale::Auto { floor: net_floor },
                 y_label: net_rate_label(opts.units.net),
@@ -606,12 +622,7 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 title: "VRAM".into(),
                 tooltip: None,
                 legend: vec![],
-                series: vec![series(
-                    "VRAM",
-                    pal.mem_rgb,
-                    h.values_n(id, "vram", slots),
-                    true,
-                )],
+                series: vec![series("VRAM", pal.mem_rgb, win_of("vram"), true)],
                 scale: Scale::Fixed(100.0),
                 y_label: pct_label,
                 capacity: slots,
@@ -622,12 +633,7 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 title: "VRAM (used)".into(),
                 tooltip: None,
                 legend: vec![],
-                series: vec![series(
-                    "VRAM",
-                    pal.mem_rgb,
-                    h.values_n(id, "vram_used", slots),
-                    true,
-                )],
+                series: vec![series("VRAM", pal.mem_rgb, win_of("vram_used"), true)],
                 scale: Scale::AutoBinary {
                     floor: 1024.0 * 1024.0 * 1024.0,
                 },
@@ -636,20 +642,43 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 x_labels,
             }
         };
+        let shared = match (g.gtt_used_bytes, g.gtt_total_bytes) {
+            (Some(u), Some(t)) => format!(
+                "{} of {}",
+                format::bytes_with(u, opts.units.mem),
+                format::bytes_with(t, opts.units.mem)
+            ),
+            (Some(u), None) => format::bytes_with(u, opts.units.mem),
+            (None, _) => NA.into(),
+        };
+        let gpu_fan = match (g.fan_rpm, g.fan_pct.filter(|v| v.is_finite())) {
+            (Some(r), Some(p)) => format!("{r} RPM · {} %", p.round() as i64),
+            (Some(r), None) => format!("{r} RPM"),
+            (None, Some(p)) => format!("{} %", p.round() as i64),
+            (None, None) => NA.into(),
+        };
+        let util = if g.suspended {
+            "Suspended".to_owned()
+        } else {
+            format::opt_percent_detail(g.util_pct)
+        };
         let driver = g
             .driver
             .clone()
             .map(|d| format!("{} · {}", vendor(g.vendor), d))
             .unwrap_or_else(|| vendor(g.vendor).into());
-        let util = format::opt_percent_detail(g.util_pct);
         let engines = g
             .engines
             .as_ref()
             .map(|list| {
                 list.iter()
-                    .map(|e| EngineRow {
+                    .enumerate()
+                    .map(|(i, e)| EngineRow {
                         label: engine_class_label(&e.class),
                         pct: e.util_pct,
+                        values: win_of(&format!("engine{i}")),
+                        capacity: slots,
+                        color: accent,
                     })
                     .collect()
             })
@@ -663,7 +692,7 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 title: "Utilization".into(),
                 tooltip: Some("Utilization of the busiest GPU engine".into()),
                 legend: vec![],
-                series: vec![series("GPU", accent, h.values_n(id, "util", slots), true)],
+                series: vec![series("GPU", accent, win_of("util"), true)],
                 scale: Scale::Fixed(100.0),
                 y_label: pct_label,
                 capacity: slots,
@@ -678,13 +707,8 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                         ("Decode".into(), pal.gpu_alt_rgb),
                     ],
                     series: vec![
-                        series("Encode", accent, h.values_n(id, "enc", slots), false),
-                        series(
-                            "Decode",
-                            pal.gpu_alt_rgb,
-                            h.values_n(id, "dec", slots),
-                            false,
-                        ),
+                        series("Encode", accent, win_of("enc"), false),
+                        series("Decode", pal.gpu_alt_rgb, win_of("dec"), false),
                     ],
                     scale: Scale::Fixed(100.0),
                     y_label: pct_label,
@@ -697,16 +721,38 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
             core_capacity: slots,
             core_color: pal.cpu_rgb,
             engines,
-            facts: vec![
-                fact("Utilization", util),
-                fact("VRAM", vram),
-                fact("Clock", format::freq(g.clock_mhz)),
-                fact("Power", format::power(g.power_w)),
-                fact("Temperature", format::temp(g.temp_c)),
-                fact("Video encode", format::opt_percent_detail(g.enc_pct)),
-                fact("Video decode", format::opt_percent_detail(g.dec_pct)),
-                fact("Driver", driver),
-            ],
+            facts: {
+                let mut f = vec![
+                    fact("Utilization", util),
+                    fact("VRAM", vram),
+                    fact("Clock", format::freq(g.clock_mhz)),
+                    fact("Memory clock", format::freq(g.mem_clock_mhz)),
+                    fact("Shared memory", shared),
+                    fact("Fan", gpu_fan),
+                    fact("Power", format::power(g.power_w)),
+                    fact("Temperature", format::temp(g.temp_c)),
+                    fact("Video encode", format::opt_percent_detail(g.enc_pct)),
+                    fact("Video decode", format::opt_percent_detail(g.dec_pct)),
+                    fact("Driver", driver),
+                ];
+                // Optional values the driver never reports are hidden instead of "N/A" (A10).
+                if g.enc_pct.is_none() {
+                    f.retain(|x| x.label != "Video encode");
+                }
+                if g.dec_pct.is_none() {
+                    f.retain(|x| x.label != "Video decode");
+                }
+                if g.mem_clock_mhz.is_none() {
+                    f.retain(|x| x.label != "Memory clock");
+                }
+                if g.gtt_used_bytes.is_none() && g.gtt_total_bytes.is_none() {
+                    f.retain(|x| x.label != "Shared memory");
+                }
+                if g.fan_rpm.is_none() && g.fan_pct.is_none() {
+                    f.retain(|x| x.label != "Fan");
+                }
+                f
+            },
         });
     }
     if let Some(fan) = s.fans.iter().find(|f| f.id == id) {
@@ -721,7 +767,7 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 title: "Speed".into(),
                 tooltip: None,
                 legend: vec![],
-                series: vec![series("Speed", accent, h.values_n(id, "rpm", slots), true)],
+                series: vec![series("Speed", accent, win_of("rpm"), true)],
                 scale: Scale::Auto { floor: 2000.0 },
                 y_label: rpm_label,
                 capacity: slots,
@@ -760,7 +806,7 @@ mod tests {
         let det = detail(&s, &h, "mem", opts).unwrap();
         assert_eq!(det.headline, "N/A");
         let swap_fact = det.facts.iter().find(|f| f.label == "Swap").unwrap();
-        assert_eq!(swap_fact.value, "N/A");
+        assert_eq!(swap_fact.value, "Not configured");
     }
 
     #[test]

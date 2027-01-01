@@ -7,15 +7,20 @@ mod actions;
 mod apps;
 mod devices;
 mod dialogs;
+mod empty;
 mod format;
 mod graph;
 mod history;
+mod mini;
+mod mock_tweaks;
 mod performance;
 mod row;
 mod services;
 mod settings;
+mod startup;
 mod theme;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
@@ -24,15 +29,18 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use relm4::{ComponentParts, ComponentSender, RelmApp, SimpleComponent};
-use tm_core::Snapshot;
+use tm_core::{HistoryWindow, Sampler, Snapshot};
 
 use crate::apps::AppsView;
 use crate::devices::ViewOpts;
 use crate::format::UnitPrefs;
 use crate::history::HistoryStore;
+use crate::mini::MiniView;
 use crate::performance::PerformanceView;
 use crate::services::ServicesView;
+use crate::settings::ProcColumns;
 use crate::settings::{GraphWindow, MemUnit, NetUnit, Settings, ThemeKind, UpdateInterval};
+use crate::startup::StartupView;
 
 const APP_ID: &str = "io.github.bjoernhar10.overlook";
 const APP_NAME: &str = "Overlook";
@@ -92,6 +100,7 @@ enum Tab {
     Performance,
     Processes,
     Services,
+    Startup,
 }
 
 impl Tab {
@@ -100,6 +109,7 @@ impl Tab {
             Tab::Performance => "performance",
             Tab::Processes => "processes",
             Tab::Services => "services",
+            Tab::Startup => "startup",
         }
     }
 }
@@ -118,9 +128,18 @@ enum Msg {
     CloseSearch,
     ReloadServices,
     TogglePrivilegedReads(bool),
+    SetHighlight(bool),
+    SetSparklines(bool),
+    SystemThemeChanged,
+    OpenDevice(String),
     EndProcess(bool),
     Preferences,
     Shortcuts,
+    Columns(ProcColumns),
+    Table(apps::TableState),
+    ToggleMini,
+    LeaveMini,
+    MiniClosed((i32, i32)),
     About,
     Quit,
     CaptureScreenshots,
@@ -128,9 +147,11 @@ enum Msg {
 
 struct App {
     rx: Receiver<Snapshot>,
+    sampler: Sampler,
     history: HistoryStore,
     last_snapshot: Option<Snapshot>,
     services_loaded: bool,
+    startup_loaded: bool,
     settings: Settings,
     tab: Tab,
     search_open: bool,
@@ -141,25 +162,86 @@ struct App {
     search_stack: gtk::Stack,
     search_btn: gtk::ToggleButton,
     perf_search: gtk::SearchEntry,
-    tab_btns: [gtk::ToggleButton; 3],
+    tab_btns: [gtk::ToggleButton; 4],
     priv_action: gio::SimpleAction,
     perf: Rc<PerformanceView>,
     apps: Rc<AppsView>,
     services: Rc<ServicesView>,
+    startup: Rc<StartupView>,
     screenshot_dir: Option<PathBuf>,
+    mini: Option<Rc<MiniView>>,
+    mini_active: bool,
     sender: ComponentSender<Self>,
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(mini) = self.mini.as_ref() {
+            mini.window.destroy();
+        }
+    }
+}
+
 impl App {
+    /// Reloads the device history from the backend's 15-minute ring buffer.
+    /// The full 15 minutes are loaded so sidebar sparklines (1 min) and every
+    /// graph window can be sliced from the same data by timestamp.
+    fn reload_history(&mut self) {
+        let mut samples = self.sampler.history(HistoryWindow::M15);
+        mock_tweaks::apply_history(&mut samples);
+        devices::load_history(&mut self.history, &samples);
+    }
+
+    fn ensure_mini(&mut self) -> Option<Rc<MiniView>> {
+        if self.mini.is_none() {
+            let app = self
+                .window
+                .application()
+                .and_then(|a| a.downcast::<adw::Application>().ok());
+            let mini = MiniView::new(app.as_ref(), self.settings.mini_size);
+            let s = self.sender.clone();
+            mini.set_on_close(move |size| s.input(Msg::MiniClosed(size)));
+            let s = self.sender.clone();
+            mini.set_on_expand(move || s.input(Msg::LeaveMini));
+            let s = self.sender.clone();
+            mini.set_on_device(move |id| s.input(Msg::OpenDevice(id)));
+            self.mini = Some(mini);
+        }
+        self.mini.clone()
+    }
+
+    fn enter_mini(&mut self) {
+        let Some(mini) = self.ensure_mini() else {
+            return;
+        };
+        if let Some(snap) = self.last_snapshot.as_ref() {
+            mini.update(&devices::devices(snap, &self.history, self.view_opts()));
+        }
+        self.mini_active = true;
+        mini.present();
+        self.window.set_visible(false);
+    }
+
+    fn leave_mini(&mut self) {
+        if let Some(mini) = self.mini.as_ref() {
+            self.settings.mini_size = mini.size();
+            self.settings.save();
+            mini.hide();
+        }
+        self.mini_active = false;
+        self.window.present();
+    }
+
     fn view_opts(&self) -> ViewOpts {
         ViewOpts {
-            theme: self.settings.theme,
+            theme: theme::current_theme(),
             window: self.settings.graph_window,
             interval: self.settings.update_interval,
             units: UnitPrefs {
                 mem: self.settings.mem_unit,
                 net: self.settings.net_unit,
             },
+            sparklines: self.settings.sidebar_sparklines,
         }
     }
 
@@ -193,9 +275,14 @@ impl App {
             Tab::Performance => 0,
             Tab::Processes => 1,
             Tab::Services => 2,
+            Tab::Startup => 3,
         };
         if !self.tab_btns[idx].is_active() {
             self.tab_btns[idx].set_active(true);
+        }
+        if tab == Tab::Startup && !self.startup_loaded {
+            self.startup_loaded = true;
+            self.startup.reload();
         }
         if tab == Tab::Services && !self.services_loaded {
             self.services_loaded = true;
@@ -217,6 +304,9 @@ impl App {
             Tab::Services => {
                 self.services.search.grab_focus();
             }
+            Tab::Startup => {
+                self.startup.search.grab_focus();
+            }
         }
     }
 
@@ -232,6 +322,7 @@ impl App {
             self.perf_search.set_text("");
             self.apps.search.set_text("");
             self.services.search.set_text("");
+            self.startup.search.set_text("");
         }
     }
 
@@ -242,6 +333,8 @@ impl App {
         let s4 = self.sender.clone();
         let s5 = self.sender.clone();
         let s6 = self.sender.clone();
+        let s7 = self.sender.clone();
+        let s8 = self.sender.clone();
         dialogs::show_preferences(
             &self.window,
             &self.settings,
@@ -253,6 +346,8 @@ impl App {
                 on_mem_unit: Box::new(move |u| s4.input(Msg::SetMemUnit(u))),
                 on_net_unit: Box::new(move |u| s5.input(Msg::SetNetUnit(u))),
                 on_privileged: Box::new(move |v| s6.input(Msg::TogglePrivilegedReads(v))),
+                on_highlight: Box::new(move |v| s7.input(Msg::SetHighlight(v))),
+                on_sparklines: Box::new(move |v| s8.input(Msg::SetSparklines(v))),
             },
         )
     }
@@ -261,9 +356,13 @@ impl App {
         let about = adw::AboutDialog::builder()
             .application_name(APP_NAME)
             .version(env!("CARGO_PKG_VERSION"))
-            .comments("System monitor for Linux — performance, processes, and services.")
             .license_type(gtk::License::MitX11)
             .website("https://github.com/bjoernhar10/overlook")
+            .comments(if tm_core::is_flatpak() {
+                "System monitor for Linux — performance, processes, and services.\nRunning as Flatpak."
+            } else {
+                "System monitor for Linux — performance, processes, and services."
+            })
             .build();
         about.present(Some(&self.window));
     }
@@ -293,12 +392,26 @@ impl App {
         }
         plan.push(("processes.png".into(), Tab::Processes, None, None));
         plan.push(("services.png".into(), Tab::Services, None, None));
+        plan.push(("startup.png".into(), Tab::Startup, None, None));
         plan.push((
             "preferences.png".into(),
             Tab::Performance,
             Some("cpu".into()),
             Some("prefs"),
         ));
+        plan.push((
+            "column-chooser.png".into(),
+            Tab::Processes,
+            None,
+            Some("columns"),
+        ));
+        plan.push((
+            "context-menu.png".into(),
+            Tab::Processes,
+            None,
+            Some("context"),
+        ));
+        plan.push(("mini-view.png".into(), Tab::Performance, None, Some("mini")));
         plan.push((
             "process-details.png".into(),
             Tab::Processes,
@@ -313,13 +426,14 @@ impl App {
         self.services_loaded = true;
         self.services.reload();
         let first_pid = apps.first_pid();
+        let mini_slot = Rc::new(RefCell::new(self.ensure_mini()));
 
         glib::spawn_future_local(async move {
             glib::timeout_future(Duration::from_millis(450)).await;
             for (file, tab, dev, overlay) in plan {
                 sender.input(Msg::Switch(tab));
-                if let Some(id) = dev {
-                    perf.select(&id);
+                if let Some(id) = dev.as_deref() {
+                    perf.select(id);
                     sender.input(Msg::SelectDevice);
                 }
                 glib::timeout_future(Duration::from_millis(260)).await;
@@ -331,10 +445,61 @@ impl App {
                         apps.show_details_for_pid(pid);
                         glib::timeout_future(Duration::from_millis(260)).await;
                     }
+                } else if overlay == Some("columns") {
+                    apps.show_column_chooser();
+                    glib::timeout_future(Duration::from_millis(260)).await;
+                } else if overlay == Some("context") {
+                    apps.select_first_process();
+                    glib::timeout_future(Duration::from_millis(120)).await;
+                    apps.show_context_menu_at(420, 260);
+                    glib::timeout_future(Duration::from_millis(300)).await;
+                } else if overlay == Some("mini") {
+                    sender.input(Msg::ToggleMini);
+                    glib::timeout_future(Duration::from_millis(500)).await;
                 }
                 let path = dir.join(&file);
-                if let Err(e) = render_widget_png(&window, &path) {
+                let rendered = if overlay == Some("mini") {
+                    match mini_slot.borrow().as_ref() {
+                        Some(mini) => render_mini_png(&mini.window, &path),
+                        None => Err("mini view not created".to_owned()),
+                    }
+                } else {
+                    render_widget_png(&window, &path)
+                };
+                if let Err(e) = rendered {
                     eprintln!("screenshot {file}: {e}");
+                }
+                if overlay == Some("columns") || overlay == Some("context") {
+                    apps.hide_popovers();
+                }
+                if let Some(id) = dev.as_deref() {
+                    let extra = if id == "cpu"
+                        && overlay.is_none()
+                        && crate::mock_tweaks::has_expanded_cpus()
+                    {
+                        Some(("perf-cpu-64.png".to_owned(), false))
+                    } else if id.starts_with("gpu:") && overlay.is_none() {
+                        Some((
+                            format!("{}-engines.png", file.trim_end_matches(".png")),
+                            true,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((extra_file, engines)) = extra {
+                        if perf.scroll_to_grid_for_screenshot(engines) {
+                            glib::timeout_future(Duration::from_millis(260)).await;
+                            if let Err(e) = render_widget_png(&window, &dir.join(&extra_file)) {
+                                eprintln!("screenshot {extra_file}: {e}");
+                            }
+                        }
+                        perf.reset_screenshot_scroll();
+                        glib::timeout_future(Duration::from_millis(100)).await;
+                    }
+                }
+                if overlay == Some("mini") {
+                    sender.input(Msg::LeaveMini);
+                    glib::timeout_future(Duration::from_millis(200)).await;
                 }
                 if overlay.is_some() {
                     // Close modal dialog via Escape key or closing visible dialog.
@@ -349,10 +514,24 @@ impl App {
     }
 }
 
+fn render_mini_png(window: &adw::Window, path: &std::path::Path) -> Result<(), String> {
+    let (w, h) = crate::mini::full_window_size(window);
+    render_png(window, path, w.max(1), h.max(1))
+}
+
 fn render_widget_png(widget: &impl IsA<gtk::Widget>, path: &std::path::Path) -> Result<(), String> {
-    let paintable = gtk::WidgetPaintable::new(Some(widget));
     let w = widget.width().max(1);
     let h = widget.height().max(1);
+    render_png(widget, path, w, h)
+}
+
+fn render_png(
+    widget: &impl IsA<gtk::Widget>,
+    path: &std::path::Path,
+    w: i32,
+    h: i32,
+) -> Result<(), String> {
+    let paintable = gtk::WidgetPaintable::new(Some(widget));
     let snapshot = gtk::Snapshot::new();
     paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
     let node = snapshot
@@ -397,7 +576,12 @@ impl SimpleComponent for App {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let settings = Settings::load();
-        theme::apply(settings.theme);
+        theme::apply_choice(settings.theme, settings.last_dark_theme);
+        {
+            let s = sender.clone();
+            adw::StyleManager::default()
+                .connect_dark_notify(move |_| s.input(Msg::SystemThemeChanged));
+        }
 
         let toast_overlay = adw::ToastOverlay::new();
         let to_toast = {
@@ -419,13 +603,30 @@ impl SimpleComponent for App {
             perf.set_on_window_change(move |w| s.input(Msg::SetWindow(w)));
         }
         let apps = AppsView::new(&window, to_toast.clone());
-        let services = ServicesView::new(&window, to_toast);
+        let services = ServicesView::new(&window, to_toast.clone());
+        let startup = StartupView::new(to_toast.clone());
         let initial_units = UnitPrefs {
             mem: settings.mem_unit,
             net: settings.net_unit,
         };
         apps.set_units(initial_units);
         services.set_units(initial_units);
+        apps.set_columns_initial(settings.proc_columns);
+        apps.set_highlight(settings.highlight_usage);
+        apps.apply_table_state(&apps::TableState {
+            order: settings.proc_column_order.clone(),
+            widths: settings.proc_column_widths.clone(),
+            sort: settings.proc_sort.0.clone(),
+            sort_desc: settings.proc_sort.1,
+        });
+        {
+            let s = sender.clone();
+            apps.set_on_columns_changed(move |cols| s.input(Msg::Columns(cols)));
+            let s = sender.clone();
+            apps.set_on_table_changed(move |state| s.input(Msg::Table(state)));
+            let s = sender.clone();
+            apps.set_on_table_changed(move |state| s.input(Msg::Table(state)));
+        }
 
         // Header bar.
         let header = adw::HeaderBar::new();
@@ -455,10 +656,12 @@ impl SimpleComponent for App {
         let b_perf = make_tab("Performance", None, Tab::Performance);
         let b_proc = make_tab("Processes", Some(&b_perf), Tab::Processes);
         let b_svc = make_tab("Services", Some(&b_perf), Tab::Services);
+        let b_start = make_tab("Startup", Some(&b_perf), Tab::Startup);
         b_perf.set_active(true);
         tab_box.append(&b_perf);
         tab_box.append(&b_proc);
         tab_box.append(&b_svc);
+        tab_box.append(&b_start);
         header.pack_start(&tab_box);
 
         let search_btn = gtk::ToggleButton::new();
@@ -471,6 +674,7 @@ impl SimpleComponent for App {
         }
 
         let menu = gio::Menu::new();
+        menu.append(Some("Mini view"), Some("win.mini-view"));
         menu.append(Some("Preferences"), Some("win.preferences"));
         menu.append(Some("Keyboard shortcuts"), Some("win.shortcuts"));
         let sec_priv = gio::Menu::new();
@@ -521,6 +725,7 @@ impl SimpleComponent for App {
         add_win_action("preferences", || Msg::Preferences);
         add_win_action("shortcuts", || Msg::Shortcuts);
         add_win_action("about", || Msg::About);
+        add_win_action("mini-view", || Msg::ToggleMini);
 
         // Search bar (Ctrl+F), swaps to the active tab's search field.
         let perf_search = gtk::SearchEntry::new();
@@ -539,6 +744,7 @@ impl SimpleComponent for App {
         search_stack.add_named(&perf_search, Some(Tab::Performance.name()));
         search_stack.add_named(&apps.search, Some(Tab::Processes.name()));
         search_stack.add_named(&services.search, Some(Tab::Services.name()));
+        search_stack.add_named(&startup.search, Some(Tab::Startup.name()));
         search_stack.set_visible_child_name(Tab::Performance.name());
 
         let search_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -559,20 +765,21 @@ impl SimpleComponent for App {
         stack.add_named(&perf.root, Some(Tab::Performance.name()));
         stack.add_named(&apps.root, Some(Tab::Processes.name()));
         stack.add_named(&services.root, Some(Tab::Services.name()));
+        stack.add_named(&startup.root, Some(Tab::Startup.name()));
         stack.set_visible_child_name(Tab::Performance.name());
 
         let mock = actions::use_mock_sampler();
-        let rx = actions::spawn_sampler(settings.update_interval.duration());
+        let (sampler, rx) = actions::start_sampler(settings.update_interval.duration());
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.append(&header);
         if mock {
-            let banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            banner.add_css_class("demo-banner");
-            let label = gtk::Label::new(Some("Sample data active (TM_MOCK=1)"));
-            label.set_xalign(0.0);
-            banner.append(&label);
-            content.append(&banner);
+            // P2: small badge in the header bar instead of a full-width banner.
+            let badge = gtk::Label::new(Some("Sample data"));
+            badge.add_css_class("demo-badge");
+            badge.set_tooltip_text(Some("Sample data active (TM_MOCK=1)"));
+            badge.set_valign(gtk::Align::Center);
+            header.pack_end(&badge);
         }
         content.append(&search_revealer);
         content.append(&stack);
@@ -580,6 +787,23 @@ impl SimpleComponent for App {
         toast_overlay.set_child(Some(&content));
         window.set_content(Some(&toast_overlay));
 
+        {
+            let keys = gtk::EventControllerKey::new();
+            let a = apps.clone();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if matches!(key, gtk::gdk::Key::Control_L | gtk::gdk::Key::Control_R) {
+                    a.set_ctrl_held(true);
+                }
+                glib::Propagation::Proceed
+            });
+            let a = apps.clone();
+            keys.connect_key_released(move |_, key, _, _| {
+                if matches!(key, gtk::gdk::Key::Control_L | gtk::gdk::Key::Control_R) {
+                    a.set_ctrl_held(false);
+                }
+            });
+            window.add_controller(keys);
+        }
         // Keyboard shortcuts.
         let keys = gtk::EventControllerKey::new();
         {
@@ -602,6 +826,14 @@ impl SimpleComponent for App {
                     }
                     gdk::Key::_3 if ctrl => {
                         s.input(Msg::Switch(Tab::Services));
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::_4 if ctrl => {
+                        s.input(Msg::Switch(Tab::Startup));
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::m | gdk::Key::M if ctrl => {
+                        s.input(Msg::ToggleMini);
                         glib::Propagation::Stop
                     }
                     gdk::Key::comma if ctrl => {
@@ -656,9 +888,11 @@ impl SimpleComponent for App {
 
         let model = App {
             rx,
+            sampler,
             history: HistoryStore::default(),
             last_snapshot: None,
             services_loaded: false,
+            startup_loaded: false,
             settings,
             tab: Tab::Performance,
             search_open: false,
@@ -669,12 +903,15 @@ impl SimpleComponent for App {
             search_stack,
             search_btn,
             perf_search,
-            tab_btns: [b_perf, b_proc, b_svc],
+            tab_btns: [b_perf, b_proc, b_svc, b_start],
             priv_action,
             perf,
             apps,
             services,
+            startup,
             screenshot_dir: opts.screenshot_dir,
+            mini: None,
+            mini_active: false,
             sender,
         };
         ComponentParts { model, widgets: () }
@@ -686,12 +923,19 @@ impl SimpleComponent for App {
                 self.perf.apply_width(self.window.width());
                 let mut latest = None;
                 while let Ok(s) = self.rx.try_recv() {
-                    devices::record(&mut self.history, &s);
                     latest = Some(s);
                 }
-                if let Some(s) = latest {
+                if let Some(mut s) = latest {
+                    mock_tweaks::apply_snapshot(&mut s);
+                    self.reload_history();
                     self.perf.update(&s, &self.history, self.view_opts());
+                    self.apps.set_mem_total(s.mem.total_bytes);
                     self.apps.update(&s.processes);
+                    if let Some(mini) = self.mini.as_ref() {
+                        if mini.is_visible() {
+                            mini.update(&devices::devices(&s, &self.history, self.view_opts()));
+                        }
+                    }
                     self.last_snapshot = Some(s);
                 }
             }
@@ -705,19 +949,36 @@ impl SimpleComponent for App {
                 self.settings.graph_window = w;
                 self.settings.save();
                 self.perf.set_window(w);
+                // Seed the graphs from the backend history for the new window.
+                let _ = self.sampler.history(history::backend_window(w));
+                self.reload_history();
                 self.refresh_views();
+            }
+            Msg::SystemThemeChanged => {
+                if self.settings.theme == ThemeKind::System {
+                    theme::apply_choice(self.settings.theme, self.settings.last_dark_theme);
+                    self.refresh_views();
+                }
             }
             Msg::SetTheme(t) => {
                 self.settings.theme = t;
+                if matches!(t, ThemeKind::Mocha | ThemeKind::Gray) {
+                    self.settings.last_dark_theme = t;
+                }
                 self.settings.save();
-                theme::apply(t);
+                theme::apply_choice(t, self.settings.last_dark_theme);
                 self.refresh_views();
+                if let (Some(mini), Some(snap)) = (self.mini.as_ref(), self.last_snapshot.as_ref())
+                {
+                    mini.update(&devices::devices(snap, &self.history, self.view_opts()));
+                    mini.window.queue_draw();
+                }
             }
             Msg::SetInterval(iv) => {
                 if self.settings.update_interval != iv {
                     self.settings.update_interval = iv;
                     self.settings.save();
-                    self.rx = actions::spawn_sampler(iv.duration());
+                    actions::set_sampler_interval(&self.sampler, iv.duration());
                     self.refresh_views();
                 }
             }
@@ -748,11 +1009,23 @@ impl SimpleComponent for App {
                 if self.tab == Tab::Services {
                     self.services.reload();
                     self.toast("Services reloaded".into());
+                } else if self.tab == Tab::Startup {
+                    self.startup.reload();
                 }
             }
             Msg::TogglePrivilegedReads(enable) => {
                 self.priv_action.set_state(&enable.to_variant());
                 self.apps.set_privileged_reads(enable);
+            }
+            Msg::SetHighlight(v) => {
+                self.settings.highlight_usage = v;
+                self.settings.save();
+                self.apps.set_highlight(v);
+            }
+            Msg::SetSparklines(v) => {
+                self.settings.sidebar_sparklines = v;
+                self.settings.save();
+                self.refresh_views();
             }
             Msg::EndProcess(force) => {
                 if self.tab == Tab::Processes {
@@ -770,7 +1043,43 @@ impl SimpleComponent for App {
                 let _ = dialogs::show_shortcuts(&self.window);
             }
             Msg::About => self.show_about(),
-            Msg::Quit => self.window.close(),
+            Msg::Table(state) => {
+                self.settings.proc_column_order = state.order;
+                self.settings.proc_column_widths = state.widths;
+                self.settings.proc_sort = (state.sort, state.sort_desc);
+                self.settings.save();
+            }
+            Msg::Columns(cols) => {
+                self.settings.proc_columns = cols;
+                self.settings.save();
+            }
+            Msg::ToggleMini => {
+                if self.mini_active {
+                    self.leave_mini();
+                } else {
+                    self.enter_mini();
+                }
+            }
+            Msg::LeaveMini => self.leave_mini(),
+            Msg::OpenDevice(id) => {
+                self.set_tab(Tab::Performance);
+                self.perf.select(&id);
+            }
+            Msg::MiniClosed(size) => {
+                self.settings.mini_size = size;
+                self.settings.save();
+                if self.mini_active {
+                    self.mini_active = false;
+                    self.window.present();
+                }
+            }
+            Msg::Quit => {
+                if let Some(mini) = self.mini.as_ref() {
+                    self.settings.mini_size = mini.size();
+                    self.settings.save();
+                }
+                self.window.close();
+            }
             Msg::CaptureScreenshots => self.capture_screenshots(),
         }
     }
