@@ -142,7 +142,7 @@ impl MiniView {
             let weak = Rc::downgrade(&this);
             this.window.connect_close_request(move |w| {
                 if let Some(t) = weak.upgrade() {
-                    let size = (w.width(), w.height());
+                    let size = full_window_size(w);
                     if size.0 > 0 && size.1 > 0 {
                         t.last_size.set(size);
                     }
@@ -216,7 +216,7 @@ impl MiniView {
     }
 
     pub fn hide(&self) {
-        let size = (self.window.width(), self.window.height());
+        let size = full_window_size(&self.window);
         if size.0 > 0 && size.1 > 0 {
             self.last_size.set(size);
         }
@@ -224,7 +224,7 @@ impl MiniView {
     }
 
     pub fn size(&self) -> (i32, i32) {
-        let size = (self.window.width(), self.window.height());
+        let size = full_window_size(&self.window);
         if self.window.is_visible() && size.0 > 0 && size.1 > 0 {
             size
         } else {
@@ -269,6 +269,14 @@ impl MiniView {
             }
         }
     }
+}
+
+/// Whole visible window, including its border, excluding transparent CSD shadows.
+/// GtkWidget width and height only describe the content box.
+pub fn full_window_size(w: &adw::Window) -> (i32, i32) {
+    #[allow(deprecated)]
+    let a = WidgetExt::allocation(w);
+    (a.width(), a.height())
 }
 
 fn theme_color(kind: DeviceKind) -> Rgb {

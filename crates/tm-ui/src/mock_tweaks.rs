@@ -73,6 +73,10 @@ fn tweak_gpu(g: &mut GpuStats) {
     }
 }
 
+pub fn has_expanded_cpus() -> bool {
+    active() && cpu_count().is_some_and(|n| n > 16)
+}
+
 pub fn apply_snapshot(s: &mut Snapshot) {
     if !active() {
         return;

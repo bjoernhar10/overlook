@@ -914,6 +914,47 @@ impl PerformanceView {
         }
     }
 
+    /// Resets the detail view scroll position between screenshot pages.
+    pub fn reset_screenshot_scroll(&self) {
+        if let Some(sw) = self
+            .detail_body
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+        {
+            sw.vadjustment().set_value(0.0);
+        }
+    }
+
+    /// Scrolls the detail view so the core or GPU engine grid fills the viewport.
+    pub fn scroll_to_grid_for_screenshot(&self, engines: bool) -> bool {
+        let panel = if engines {
+            &self.engines_panel
+        } else {
+            &self.cores_panel
+        };
+        if !panel.is_visible() {
+            return false;
+        }
+        let Some(sw) = panel
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+        else {
+            return false;
+        };
+        let Some(bounds) = panel.compute_bounds(&self.detail_body) else {
+            return false;
+        };
+        let adj = sw.vadjustment();
+        let max = (adj.upper() - adj.page_size()).max(adj.lower());
+        let value = if engines {
+            max
+        } else {
+            f64::from(bounds.y()).clamp(adj.lower(), max)
+        };
+        adj.set_value(value);
+        true
+    }
+
     /// IDs of currently listed devices (used for screenshot automation).
     pub fn device_ids(&self) -> Vec<String> {
         self.order.borrow().clone()

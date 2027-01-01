@@ -867,3 +867,21 @@ switch {
   border-top: 1px solid @c-border;
   background-color: @c-mantle;
 }
+
+label.sort-paused {
+  color: @c-muted;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.sort-paused-stack {
+  background-color: @c-base;
+}
+label.sort-paused-title {
+  color: @c-subtext;
+  font-size: 12px;
+  font-weight: 500;
+}
+.sort-paused-arrow {
+  color: @c-subtext;
+}

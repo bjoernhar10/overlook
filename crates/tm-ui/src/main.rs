@@ -432,8 +432,8 @@ impl App {
             glib::timeout_future(Duration::from_millis(450)).await;
             for (file, tab, dev, overlay) in plan {
                 sender.input(Msg::Switch(tab));
-                if let Some(id) = dev {
-                    perf.select(&id);
+                if let Some(id) = dev.as_deref() {
+                    perf.select(id);
                     sender.input(Msg::SelectDevice);
                 }
                 glib::timeout_future(Duration::from_millis(260)).await;
@@ -460,7 +460,7 @@ impl App {
                 let path = dir.join(&file);
                 let rendered = if overlay == Some("mini") {
                     match mini_slot.borrow().as_ref() {
-                        Some(mini) => render_widget_png(&mini.window, &path),
+                        Some(mini) => render_mini_png(&mini.window, &path),
                         None => Err("mini view not created".to_owned()),
                     }
                 } else {
@@ -471,6 +471,31 @@ impl App {
                 }
                 if overlay == Some("columns") || overlay == Some("context") {
                     apps.hide_popovers();
+                }
+                if let Some(id) = dev.as_deref() {
+                    let extra = if id == "cpu"
+                        && overlay.is_none()
+                        && crate::mock_tweaks::has_expanded_cpus()
+                    {
+                        Some(("perf-cpu-64.png".to_owned(), false))
+                    } else if id.starts_with("gpu:") && overlay.is_none() {
+                        Some((
+                            format!("{}-engines.png", file.trim_end_matches(".png")),
+                            true,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((extra_file, engines)) = extra {
+                        if perf.scroll_to_grid_for_screenshot(engines) {
+                            glib::timeout_future(Duration::from_millis(260)).await;
+                            if let Err(e) = render_widget_png(&window, &dir.join(&extra_file)) {
+                                eprintln!("screenshot {extra_file}: {e}");
+                            }
+                        }
+                        perf.reset_screenshot_scroll();
+                        glib::timeout_future(Duration::from_millis(100)).await;
+                    }
                 }
                 if overlay == Some("mini") {
                     sender.input(Msg::LeaveMini);
@@ -489,10 +514,24 @@ impl App {
     }
 }
 
+fn render_mini_png(window: &adw::Window, path: &std::path::Path) -> Result<(), String> {
+    let (w, h) = crate::mini::full_window_size(window);
+    render_png(window, path, w.max(1), h.max(1))
+}
+
 fn render_widget_png(widget: &impl IsA<gtk::Widget>, path: &std::path::Path) -> Result<(), String> {
-    let paintable = gtk::WidgetPaintable::new(Some(widget));
     let w = widget.width().max(1);
     let h = widget.height().max(1);
+    render_png(widget, path, w, h)
+}
+
+fn render_png(
+    widget: &impl IsA<gtk::Widget>,
+    path: &std::path::Path,
+    w: i32,
+    h: i32,
+) -> Result<(), String> {
+    let paintable = gtk::WidgetPaintable::new(Some(widget));
     let snapshot = gtk::Snapshot::new();
     paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
     let node = snapshot

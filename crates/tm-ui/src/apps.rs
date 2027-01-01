@@ -592,6 +592,53 @@ fn header_at(view: &gtk::ColumnView, x: f64, y: f64) -> bool {
     false
 }
 
+/// Pause indicator displayed over the process table header without resizing columns.
+struct PauseHeader {
+    root: gtk::Box,
+    title: gtk::Label,
+    line: gtk::Box,
+    arrow: gtk::Image,
+    target: RefCell<Option<gtk::Widget>>,
+    hidden: RefCell<Option<gtk::Widget>>,
+    stacked: Cell<bool>,
+}
+
+impl PauseHeader {
+    fn new() -> Self {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.set_can_target(false);
+        root.set_visible(false);
+        let title = gtk::Label::new(None);
+        title.add_css_class("sort-paused-title");
+        title.set_xalign(1.0);
+        title.set_margin_end(12);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        line.set_valign(gtk::Align::Center);
+        let label = gtk::Label::new(Some("Paused"));
+        label.add_css_class("sort-paused");
+        let arrow = gtk::Image::from_icon_name("pan-down-symbolic");
+        arrow.add_css_class("sort-paused-arrow");
+        arrow.set_pixel_size(12);
+        line.append(&label);
+        line.append(&arrow);
+        title.set_vexpand(true);
+        title.set_valign(gtk::Align::End);
+        line.set_vexpand(true);
+        line.set_valign(gtk::Align::Center);
+        root.append(&title);
+        root.append(&line);
+        Self {
+            root,
+            title,
+            line,
+            arrow,
+            target: RefCell::new(None),
+            hidden: RefCell::new(None),
+            stacked: Cell::new(false),
+        }
+    }
+}
+
 pub struct AppsView {
     pub root: gtk::Box,
     pub search: gtk::SearchEntry,
@@ -616,6 +663,7 @@ pub struct AppsView {
     applying_table: Cell<bool>,
     /// Sorting is paused while a menu is open or Ctrl is held.
     sort_paused: Cell<bool>,
+    pause_header: PauseHeader,
     ctrl_held: Cell<bool>,
     menu_open: Cell<u32>,
     frozen_order: RefCell<Vec<String>>,
@@ -945,6 +993,7 @@ impl AppsView {
             column_order: RefCell::new(COLUMN_DEFS.iter().map(|(c, ..)| *c).collect()),
             applying_table: Cell::new(false),
             sort_paused: Cell::new(false),
+            pause_header: PauseHeader::new(),
             ctrl_held: Cell::new(false),
             menu_open: Cell::new(0),
             frozen_order: RefCell::new(Vec::new()),
@@ -969,6 +1018,49 @@ impl AppsView {
             expanded_once: Cell::new(false),
         });
 
+        // Overlay keeps column widths and the table itself unchanged while paused.
+        if let Some(overlay) = this
+            .view
+            .ancestor(gtk::Overlay::static_type())
+            .and_downcast::<gtk::Overlay>()
+        {
+            overlay.add_overlay(&this.pause_header.root);
+            let weak = Rc::downgrade(&this);
+            overlay.connect_get_child_position(move |overlay, child| {
+                let t = weak.upgrade()?;
+                let ph = &t.pause_header;
+                if child != ph.root.upcast_ref::<gtk::Widget>() {
+                    return None;
+                }
+                let indicator = ph.target.borrow().clone()?;
+                let bx = indicator.parent()?;
+                let button = bx.parent()?;
+                if ph.stacked.get() {
+                    let bounds = bx.compute_bounds(overlay)?;
+                    #[allow(deprecated)]
+                    let alloc = button.allocation();
+                    let horizontal_padding = (alloc.width() - button.width()).max(0);
+                    let vertical_padding = (alloc.height() - button.height()).max(0);
+                    let x = bounds.x().round() as i32 - horizontal_padding / 2;
+                    let y = bounds.y().round() as i32 - vertical_padding / 2;
+                    return Some(gtk::gdk::Rectangle::new(
+                        x,
+                        y,
+                        alloc.width(),
+                        alloc.height(),
+                    ));
+                }
+                let bounds = indicator.compute_bounds(overlay)?;
+                let (min_w, nat_w, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+                let width = nat_w.max(min_w);
+                let (min_h, nat_h, _, _) = child.measure(gtk::Orientation::Vertical, width);
+                let height = nat_h.max(min_h);
+                let x = (bounds.x() + bounds.width()).round() as i32 + 4;
+                let y = (bounds.y() + (bounds.height() - height as f32) / 2.0).round() as i32;
+                Some(gtk::gdk::Rectangle::new(x, y, width, height))
+            });
+        }
+
         // Default sort: Memory descending.
         if let Some((_, mem)) = this.columns.iter().find(|(c, _)| *c == SortCol::Mem) {
             view.sort_by_column(Some(mem), gtk::SortType::Descending);
@@ -992,6 +1084,7 @@ impl AppsView {
                     }
                     desc = s.primary_sort_order() == gtk::SortType::Descending;
                     *t.sort.borrow_mut() = (*kind, desc);
+                    t.sync_pause_label();
                     t.rebuild();
                     t.notify_table();
                 }
@@ -1413,8 +1506,119 @@ impl AppsView {
 
     fn update_pause(self: &Rc<Self>) {
         let paused = self.menu_open.get() > 0 || self.ctrl_held.get();
-        if self.sort_paused.replace(paused) != paused && !paused {
+        let changed = self.sort_paused.replace(paused) != paused;
+        self.sync_pause_label();
+        if changed && !paused {
             self.rebuild();
+        }
+    }
+
+    /// Places the subtle pause indicator next to the current sort arrow.
+    fn sync_pause_label(&self) {
+        let mut target: Option<(gtk::Box, gtk::Widget)> = None;
+        if self.sort_paused.get() {
+            let (col, _) = *self.sort.borrow();
+            let title = self
+                .columns
+                .iter()
+                .find(|(c, _)| *c == col)
+                .and_then(|(_, c)| c.title());
+            if let Some(title) = title {
+                let mut child = self.view.first_child();
+                while let Some(h) = child {
+                    if h.css_name() == "header" {
+                        let mut button = h.first_child();
+                        while let Some(b) = button {
+                            if let Some(bx) = b.first_child().and_downcast::<gtk::Box>() {
+                                let mut matches = false;
+                                let mut indicator = None;
+                                let mut c = bx.first_child();
+                                while let Some(w) = c {
+                                    if let Some(l) = w.downcast_ref::<gtk::Label>() {
+                                        if !l.has_css_class("sort-paused") && l.text() == title {
+                                            matches = true;
+                                        }
+                                    }
+                                    if w.css_name() == "sort-indicator" {
+                                        indicator = Some(w.clone());
+                                    }
+                                    c = w.next_sibling();
+                                }
+                                if matches {
+                                    if let Some(i) = indicator {
+                                        target = Some((bx, i));
+                                    }
+                                }
+                            }
+                            button = b.next_sibling();
+                        }
+                    }
+                    child = h.next_sibling();
+                }
+            }
+        }
+        let ph = &self.pause_header;
+        if let Some(old) = ph.hidden.borrow_mut().take() {
+            old.set_opacity(1.0);
+        }
+        if let Some((bx, indicator)) = target {
+            let (col, desc) = *self.sort.borrow();
+            let numeric = matches!(
+                col,
+                SortCol::Pid
+                    | SortCol::Cpu
+                    | SortCol::Mem
+                    | SortCol::Swap
+                    | SortCol::Disk
+                    | SortCol::Gpu
+                    | SortCol::GpuMem
+            );
+            ph.stacked.set(numeric);
+            ph.title.set_visible(numeric);
+            ph.arrow.set_visible(numeric);
+            if numeric {
+                let title = self
+                    .columns
+                    .iter()
+                    .find(|(c, _)| *c == col)
+                    .and_then(|(_, c)| c.title())
+                    .unwrap_or_default();
+                ph.title.set_text(&title);
+                ph.arrow.set_icon_name(Some(if desc {
+                    "pan-down-symbolic"
+                } else {
+                    "pan-up-symbolic"
+                }));
+                ph.line.set_halign(gtk::Align::End);
+                ph.root.add_css_class("sort-paused-stack");
+                // Use the header padding when a narrow column needs it for
+                // the pause text and arrow on the second line.
+                let button_width = bx
+                    .parent()
+                    .map(|b| {
+                        #[allow(deprecated)]
+                        let a = b.allocation();
+                        a.width()
+                    })
+                    .unwrap_or(0);
+                let line_width = ph.line.measure(gtk::Orientation::Horizontal, -1).1;
+                let inset = ((button_width - line_width) / 2).clamp(1, 12);
+                ph.line.set_margin_end(inset);
+                bx.set_opacity(0.0);
+                *ph.hidden.borrow_mut() = Some(bx.upcast());
+            } else {
+                ph.line.set_halign(gtk::Align::Start);
+                ph.line.set_margin_end(0);
+                ph.root.remove_css_class("sort-paused-stack");
+            }
+            *ph.target.borrow_mut() = Some(indicator);
+            ph.root.set_visible(true);
+        } else {
+            *ph.target.borrow_mut() = None;
+            ph.root.set_visible(false);
+        }
+        if let Some(parent) = ph.root.parent() {
+            parent.queue_allocate();
         }
     }
 
@@ -2079,6 +2283,9 @@ impl AppsView {
 
     pub fn update(self: &Rc<Self>, processes: &[ProcInfo]) {
         self.ticks.set(self.ticks.get().saturating_add(1));
+        if self.sort_paused.get() {
+            self.sync_pause_label();
+        }
         *self.last.borrow_mut() = processes.to_vec();
         self.apply(processes);
     }
