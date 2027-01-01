@@ -11,15 +11,25 @@ pub enum ThemeKind {
     #[default]
     Mocha,
     Gray,
+    Latte,
+    /// Follow the system light/dark preference.
+    System,
 }
 
 impl ThemeKind {
-    pub const ALL: [ThemeKind; 2] = [ThemeKind::Mocha, ThemeKind::Gray];
+    pub const ALL: [ThemeKind; 4] = [
+        ThemeKind::Mocha,
+        ThemeKind::Gray,
+        ThemeKind::Latte,
+        ThemeKind::System,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             ThemeKind::Mocha => "mocha",
             ThemeKind::Gray => "gray",
+            ThemeKind::Latte => "latte",
+            ThemeKind::System => "system",
         }
     }
 
@@ -27,6 +37,8 @@ impl ThemeKind {
         match self {
             ThemeKind::Mocha => "Catppuccin Mocha",
             ThemeKind::Gray => "Gray",
+            ThemeKind::Latte => "Catppuccin Latte",
+            ThemeKind::System => "Follow system",
         }
     }
 
@@ -34,6 +46,8 @@ impl ThemeKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "mocha" | "catppuccin" | "catppuccin-mocha" => Some(ThemeKind::Mocha),
             "gray" | "grey" => Some(ThemeKind::Gray),
+            "latte" | "catppuccin-latte" | "light" => Some(ThemeKind::Latte),
+            "system" | "auto" | "follow-system" => Some(ThemeKind::System),
             _ => None,
         }
     }
@@ -264,6 +278,12 @@ pub struct Settings {
     pub proc_column_widths: Vec<(String, i32)>,
     /// Process table sort column key and direction.
     pub proc_sort: (String, bool),
+    /// Subtle heat coloring of CPU/memory cells in the process table.
+    pub highlight_usage: bool,
+    /// Show sparklines in the Performance sidebar.
+    pub sidebar_sparklines: bool,
+    /// Last explicitly chosen dark theme, used by "Follow system".
+    pub last_dark_theme: ThemeKind,
 }
 
 /// Default process column order.
@@ -308,6 +328,9 @@ impl Default for Settings {
             proc_column_order: default_column_order(),
             proc_column_widths: Vec::new(),
             proc_sort: ("mem".to_string(), true),
+            highlight_usage: true,
+            sidebar_sparklines: true,
+            last_dark_theme: ThemeKind::Mocha,
         }
     }
 }
@@ -356,7 +379,7 @@ impl Settings {
     pub fn to_toml(&self) -> String {
         let c = self.proc_columns;
         format!(
-            "theme = \"{}\"\nupdate_interval = \"{}\"\ngraph_window = \"{}\"\nnet_unit = \"{}\"\nmem_unit = \"{}\"\n\n[process_columns]\npid = {}\nuser = {}\ncpu = {}\nmem = {}\nswap = {}\ndisk = {}\ngpu = {}\ngpu_mem = {}\n\n[mini_view]\nwidth = {}\nheight = {}\n\n[process_table]\norder = \"{}\"\nsort = \"{}\"\nsort_desc = {}\nwidths = \"{}\"\n",
+            "theme = \"{}\"\nupdate_interval = \"{}\"\ngraph_window = \"{}\"\nnet_unit = \"{}\"\nmem_unit = \"{}\"\n\n[process_columns]\npid = {}\nuser = {}\ncpu = {}\nmem = {}\nswap = {}\ndisk = {}\ngpu = {}\ngpu_mem = {}\n\n[mini_view]\nwidth = {}\nheight = {}\n\n[process_table]\norder = \"{}\"\nsort = \"{}\"\nsort_desc = {}\nwidths = \"{}\"\n\n[appearance]\nhighlight_usage = {}\nsidebar_sparklines = {}\nlast_dark_theme = \"{}\"\n",
             self.theme.as_str(),
             self.update_interval.as_str(),
             self.graph_window.as_str(),
@@ -380,6 +403,9 @@ impl Settings {
                 .map(|(k, w)| format!("{k}:{w}"))
                 .collect::<Vec<_>>()
                 .join(","),
+            self.highlight_usage,
+            self.sidebar_sparklines,
+            self.last_dark_theme.as_str(),
         )
     }
 
@@ -460,6 +486,21 @@ impl Settings {
                             .collect();
                     }
                     _ => {}
+                }
+            } else if section == "appearance" {
+                if let Ok(b) = val.parse::<bool>() {
+                    match key {
+                        "highlight_usage" => out.highlight_usage = b,
+                        "sidebar_sparklines" => out.sidebar_sparklines = b,
+                        "last_dark_theme" => {
+                            if let Some(t) = ThemeKind::from_str(val) {
+                                if matches!(t, ThemeKind::Mocha | ThemeKind::Gray) {
+                                    out.last_dark_theme = t;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             } else if section == "mini_view" {
                 if let Ok(n) = val.parse::<i32>() {

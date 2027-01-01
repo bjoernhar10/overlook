@@ -64,6 +64,16 @@ fn text_column(
         let Some(label) = item.child().and_downcast::<gtk::Label>() else {
             return;
         };
+        if prop == "c2" {
+            label.add_css_class("mono");
+        }
+        if prop == "c0" || prop == "c2" {
+            if row.c4() == "enabled" {
+                label.remove_css_class("startup-disabled");
+            } else {
+                label.add_css_class("startup-disabled");
+            }
+        }
         let binding = row
             .bind_property(prop, &label, "label")
             .sync_create()
@@ -108,8 +118,9 @@ impl StartupView {
         let selection = gtk::NoSelection::new(Some(filtered));
         let view = gtk::ColumnView::new(Some(selection));
         view.add_css_class("data-view");
-        view.append_column(&text_column("Name", "c0", false, 240, false));
-        view.append_column(&text_column("Source", "c1", false, 140, true));
+        view.add_css_class("startup-view");
+        view.append_column(&text_column("Name", "c0", true, 240, false));
+        view.append_column(&text_column("Source", "c1", false, 160, true));
         view.append_column(&text_column("Command", "c2", true, 320, true));
 
         let this_slot: Rc<RefCell<Option<std::rc::Weak<StartupView>>>> =
@@ -165,7 +176,7 @@ impl StartupView {
             }
         });
         let enabled_col = gtk::ColumnViewColumn::new(Some("Enabled"), Some(factory));
-        enabled_col.set_fixed_width(96);
+        enabled_col.set_fixed_width(88);
         view.append_column(&enabled_col);
 
         let scroll = gtk::ScrolledWindow::new();

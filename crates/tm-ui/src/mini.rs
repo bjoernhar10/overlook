@@ -29,6 +29,7 @@ struct MiniRow {
     value: gtk::Label,
     spark: gtk::DrawingArea,
     data: SparkData,
+    device_id: RefCell<Option<String>>,
 }
 
 pub struct MiniView {
@@ -37,6 +38,8 @@ pub struct MiniView {
     last_size: Cell<(i32, i32)>,
     on_close: CloseCb,
     on_expand: RefCell<Option<Box<dyn Fn()>>>,
+    #[allow(clippy::type_complexity)]
+    on_device: RefCell<Option<Box<dyn Fn(String)>>>,
 }
 
 impl MiniView {
@@ -55,6 +58,9 @@ impl MiniView {
 
         let header = adw::HeaderBar::new();
         header.add_css_class("top-bar");
+        let title = gtk::Label::new(Some("Overlook Mini"));
+        title.add_css_class("heading");
+        header.set_title_widget(Some(&title));
         let expand = gtk::Button::from_icon_name("view-restore-symbolic");
         expand.set_tooltip_text(Some("Back to main window (Ctrl+M)"));
         expand.add_css_class("search-btn");
@@ -99,6 +105,7 @@ impl MiniView {
                 value,
                 spark,
                 data,
+                device_id: RefCell::new(None),
             });
         }
 
@@ -118,6 +125,7 @@ impl MiniView {
             last_size: Cell::new(size),
             on_close: RefCell::new(None),
             on_expand: RefCell::new(None),
+            on_device: RefCell::new(None),
         });
 
         {
@@ -146,6 +154,24 @@ impl MiniView {
                 glib::Propagation::Stop
             });
         }
+        for i in 0..this.rows.len() {
+            let click = gtk::GestureClick::new();
+            let weak = Rc::downgrade(&this);
+            click.connect_released(move |_, _, _, _| {
+                let Some(t) = weak.upgrade() else { return };
+                let id = t.rows[i].device_id.borrow().clone();
+                if let Some(cb) = t.on_expand.borrow().as_ref() {
+                    cb();
+                }
+                if let Some(id) = id {
+                    if let Some(cb) = t.on_device.borrow().as_ref() {
+                        cb(id);
+                    }
+                }
+            });
+            this.rows[i].root.add_controller(click);
+            this.rows[i].root.set_cursor_from_name(Some("pointer"));
+        }
         {
             // Ctrl+M inside the mini window returns to the main window.
             let keys = gtk::EventControllerKey::new();
@@ -170,6 +196,11 @@ impl MiniView {
 
     pub fn set_on_close(&self, f: impl Fn((i32, i32)) + 'static) {
         *self.on_close.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Called with the device id when a mini card is clicked.
+    pub fn set_on_device(&self, f: impl Fn(String) + 'static) {
+        *self.on_device.borrow_mut() = Some(Box::new(f));
     }
 
     pub fn set_on_expand(&self, f: impl Fn() + 'static) {
@@ -209,6 +240,7 @@ impl MiniView {
             match pick {
                 Some(d) => {
                     row.root.set_visible(true);
+                    *row.device_id.borrow_mut() = Some(d.id.clone());
                     let name = match row.kind {
                         DeviceKind::Net | DeviceKind::Disk => format!(
                             "{} · {}",

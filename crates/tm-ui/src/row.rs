@@ -75,6 +75,10 @@ mod imp {
         pub c8: RefCell<String>,
         #[property(get, set)]
         pub state: RefCell<String>,
+        /// Resolved app icon name or path (loaded asynchronously).
+        #[property(get, set)]
+        pub icon: RefCell<String>,
+        pub app_id: RefCell<String>,
 
         pub key: RefCell<String>,
         pub kind: Cell<RowKind>,
@@ -103,6 +107,14 @@ impl Row {
         *obj.imp().key.borrow_mut() = key.to_owned();
         obj.imp().kind.set(kind);
         obj
+    }
+
+    pub fn app_id(&self) -> String {
+        self.imp().app_id.borrow().clone()
+    }
+
+    pub fn set_app_id(&self, id: &str) {
+        *self.imp().app_id.borrow_mut() = id.to_owned();
     }
 
     pub fn key(&self) -> String {

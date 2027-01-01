@@ -67,8 +67,27 @@ pub fn graph_area(spec: SharedSpec, height: i32) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
     area.set_content_height(height);
     area.set_hexpand(true);
+    let hover: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
+    let motion = gtk::EventControllerMotion::new();
+    {
+        let hover = hover.clone();
+        let a = area.clone();
+        motion.connect_motion(move |_, x, y| {
+            hover.set(Some((x, y)));
+            a.queue_draw();
+        });
+    }
+    {
+        let hover = hover.clone();
+        let a = area.clone();
+        motion.connect_leave(move |_| {
+            hover.set(None);
+            a.queue_draw();
+        });
+    }
+    area.add_controller(motion);
     area.set_draw_func(move |_, cr, w, h| {
-        draw_graph(cr, f64::from(w), f64::from(h), &spec.borrow());
+        draw_graph_hover(cr, f64::from(w), f64::from(h), &spec.borrow(), hover.get());
     });
     area
 }
@@ -340,7 +359,34 @@ fn text(cr: &Context, s: &str, x: f64, y: f64, right_align: bool) {
     let _ = cr.show_text(s);
 }
 
-pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
+fn hex_rgb(s: &str) -> Rgb {
+    let v = u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap_or(0);
+    rgb(v)
+}
+
+fn window_seconds(start_label: &str) -> f64 {
+    let mut parts = start_label.split_whitespace();
+    let n: f64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(60.0);
+    match parts.next() {
+        Some(u) if u.starts_with("min") => n * 60.0,
+        _ => n,
+    }
+}
+
+fn ago_text(secs: f64) -> String {
+    let s = secs.round() as i64;
+    if s <= 0 {
+        "Now".to_owned()
+    } else if s < 60 {
+        format!("{s} s ago")
+    } else if s % 60 == 0 {
+        format!("{} min ago", s / 60)
+    } else {
+        format!("{} min {} s ago", s / 60, s % 60)
+    }
+}
+
+pub fn draw_graph_hover(cr: &Context, w: f64, h: f64, spec: &GraphSpec, hover: Option<(f64, f64)>) {
     let pal = theme::current_palette();
     let max = upper_bound(&spec.series, spec.scale);
     let intervals = if h < 120.0 { 2 } else { 4 };
@@ -387,14 +433,14 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
     }
     let _ = cr.stroke();
 
-    if spec
+    let empty = spec
         .series
         .iter()
-        .all(|s| s.values.iter().all(Option::is_none))
-    {
+        .all(|s| s.values.iter().all(Option::is_none));
+    if false {
         cr.select_font_face("Inter", FontSlant::Normal, FontWeight::Normal);
         cr.set_font_size(12.0);
-        let label = crate::format::NA;
+        let label = "No data for this metric";
         let tw = cr.text_extents(label).map(|e| e.width()).unwrap_or(0.0);
         cr.set_source_rgb(pal.panel_rgb.0, pal.panel_rgb.1, pal.panel_rgb.2);
         cr.rectangle(
@@ -426,8 +472,20 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
     }
     let _ = cr.restore();
 
+    if empty {
+        cr.select_font_face("Inter", FontSlant::Normal, FontWeight::Normal);
+        cr.set_font_size(12.0);
+        let label = "Not reported by driver";
+        cr.set_source_rgb(pal.axis_rgb.0, pal.axis_rgb.1, pal.axis_rgb.2);
+        text(cr, label, left + pw - 6.0, top + ph - 8.0, true);
+    }
+
     // Signature "Now" edge: 1 px hairline at the right plot edge.
     draw_now_edge(cr, left + pw, top, ph, pal);
+
+    if let Some((hx, hy)) = hover {
+        draw_hover(cr, spec, hx, hy, left, top, pw, ph, max, pal);
+    }
 
     // Axis labels
     cr.set_source_rgb(pal.axis_rgb.0, pal.axis_rgb.1, pal.axis_rgb.2);
@@ -442,6 +500,139 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
     let mw = text_width(cr, mid_label);
     text(cr, mid_label, left + pw / 2.0 - mw / 2.0, base, false);
     text(cr, "Now", left + pw, base, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hover(
+    cr: &Context,
+    spec: &GraphSpec,
+    hx: f64,
+    hy: f64,
+    left: f64,
+    top: f64,
+    pw: f64,
+    ph: f64,
+    max: f64,
+    pal: theme::Palette,
+) {
+    if hx < left || hx > left + pw || hy < top - 8.0 || hy > top + ph + 24.0 {
+        return;
+    }
+    let n = spec
+        .series
+        .iter()
+        .map(|s| s.values.len())
+        .max()
+        .unwrap_or(0);
+    if n == 0 {
+        return;
+    }
+    let capacity = spec.capacity.max(n);
+    let steps = (capacity.max(2) - 1) as f64;
+    let from_end = (((left + pw - hx) * steps / pw).round()).clamp(0.0, steps) as usize;
+    if from_end >= n {
+        return;
+    }
+    let idx = n - 1 - from_end;
+    let x = x_of(from_end, capacity, left, pw);
+    let (tr, tg, tb) = pal.text_rgb;
+    cr.set_source_rgba(tr, tg, tb, 0.25);
+    cr.set_line_width(1.0);
+    let lx = x.floor() + 0.5;
+    cr.move_to(lx, top);
+    cr.line_to(lx, top + ph);
+    let _ = cr.stroke();
+
+    let secs = from_end as f64 * window_seconds(spec.x_labels.0) / steps;
+    let time = ago_text(secs);
+    let mut rows: Vec<(String, Rgb)> = Vec::new();
+    for s in &spec.series {
+        let v = s.values.get(idx).copied().flatten();
+        let text = match v {
+            Some(v) => (spec.y_label)(v),
+            None => crate::format::NA.to_owned(),
+        };
+        let label = if s.label.is_empty() {
+            text
+        } else {
+            format!("{}  {text}", s.label)
+        };
+        rows.push((label, s.color));
+    }
+    let _ = max;
+    cr.select_font_face("Inter", FontSlant::Normal, FontWeight::Normal);
+    cr.set_font_size(12.0);
+    let dot = 12.0;
+    let tw = rows
+        .iter()
+        .map(|(t, _)| text_width12(cr, t))
+        .chain(std::iter::once(text_width12(cr, &time)))
+        .fold(0.0_f64, f64::max);
+    let bw = tw + dot + 16.0;
+    let bh = 6.0 * 2.0 + 16.0 * (rows.len() as f64 + 1.0);
+    let mut bx = hx + 12.0;
+    if bx + bw > left + pw {
+        bx = hx - 12.0 - bw;
+    }
+    bx = bx.max(2.0);
+    let mut by = hy + 12.0;
+    if by + bh > top + ph + 24.0 {
+        by = hy - 12.0 - bh;
+    }
+    by = by.max(2.0);
+    let surf = hex_rgb(pal.surface0);
+    rounded_rect(cr, bx, by, bw, bh, 6.0);
+    cr.set_source_rgb(surf.0, surf.1, surf.2);
+    let _ = cr.fill_preserve();
+    // border rgba string "rgba(r,g,b,a)"
+    let (br, bg, bb, ba) = parse_rgba(pal.border_rgba);
+    cr.set_source_rgba(br, bg, bb, ba);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+    let muted = hex_rgb(pal.muted);
+    cr.set_source_rgb(muted.0, muted.1, muted.2);
+    cr.move_to(bx + 8.0, by + 6.0 + 12.0);
+    let _ = cr.show_text(&time);
+    let text = hex_rgb(pal.text);
+    for (i, (label, color)) in rows.iter().enumerate() {
+        let cy = by + 6.0 + 16.0 * (i as f64 + 1.0) + 12.0;
+        cr.set_source_rgb(color.0, color.1, color.2);
+        cr.arc(bx + 8.0 + 3.0, cy - 4.0, 3.0, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+        cr.set_source_rgb(text.0, text.1, text.2);
+        cr.move_to(bx + 8.0 + dot, cy);
+        let _ = cr.show_text(label);
+    }
+}
+
+fn text_width12(cr: &Context, s: &str) -> f64 {
+    cr.select_font_face("Inter", FontSlant::Normal, FontWeight::Normal);
+    cr.set_font_size(12.0);
+    cr.text_extents(s)
+        .map(|e| (e.x_bearing() + e.width()).max(e.x_advance()))
+        .unwrap_or(0.0)
+}
+
+fn parse_rgba(s: &str) -> (f64, f64, f64, f64) {
+    let inner = s
+        .trim()
+        .trim_start_matches("rgba(")
+        .trim_start_matches("rgb(")
+        .trim_end_matches(')');
+    let p: Vec<f64> = inner
+        .split(',')
+        .filter_map(|v| v.trim().parse().ok())
+        .collect();
+    if p.len() >= 3 {
+        (
+            p[0] / 255.0,
+            p[1] / 255.0,
+            p[2] / 255.0,
+            if p.len() > 3 { p[3] } else { 1.0 },
+        )
+    } else {
+        (1.0, 1.0, 1.0, 0.08)
+    }
 }
 
 fn draw_now_edge(cr: &Context, x: f64, top: f64, h: f64, pal: theme::Palette) {

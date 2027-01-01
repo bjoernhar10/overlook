@@ -162,6 +162,7 @@ pub struct ServicesView {
     root_store: gio::ListStore,
     registry: RefCell<HashMap<String, Row>>,
     selection: gtk::SingleSelection,
+    empty: crate::empty::EmptyState,
     columns: Vec<(usize, gtk::ColumnViewColumn)>,
     sort: RefCell<Option<(usize, bool)>>,
     query: Rc<RefCell<String>>,
@@ -409,6 +410,12 @@ impl ServicesView {
         scroll.set_child(Some(&view));
         scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
         scroll.set_vexpand(true);
+        let empty = crate::empty::EmptyState::new("Clear filters");
+        let overlay = gtk::Overlay::new();
+        overlay.set_vexpand(true);
+        overlay.set_child(Some(&scroll));
+        overlay.add_overlay(&empty.root);
+        let scroll = overlay;
         scroll.set_hexpand(true);
         scroll.add_css_class("table-scroll");
         scroll.set_overflow(gtk::Overflow::Hidden);
@@ -493,6 +500,7 @@ impl ServicesView {
             root_store,
             registry: RefCell::new(HashMap::new()),
             selection,
+            empty,
             columns,
             sort: RefCell::new(None),
             query,
@@ -534,6 +542,7 @@ impl ServicesView {
                         f.changed(gtk::FilterChange::Different);
                     }
                     t.update_summary();
+                    t.update_empty();
                 }
             });
         }
@@ -550,6 +559,7 @@ impl ServicesView {
                         f.changed(gtk::FilterChange::Different);
                     }
                     t.update_summary();
+                    t.update_empty();
                 }
             });
         }
@@ -593,6 +603,15 @@ impl ServicesView {
                     *t.query.borrow_mut() = e.text().trim().to_owned();
                     t.filter.changed(gtk::FilterChange::Different);
                     t.update_summary();
+                    t.update_empty();
+                }
+            });
+        }
+        {
+            let t = Rc::downgrade(&this);
+            this.empty.button.connect_clicked(move |_| {
+                if let Some(t) = t.upgrade() {
+                    t.clear_filters();
                 }
             });
         }
@@ -698,6 +717,7 @@ impl ServicesView {
         drop(f);
         self.filter.changed(gtk::FilterChange::Different);
         self.update_summary();
+        self.update_empty();
     }
 
     #[allow(dead_code)]
@@ -713,6 +733,16 @@ impl ServicesView {
     }
 
     fn update_buttons(&self) {
+        let has_selection = self.selected().is_some();
+        for b in [
+            &self.details_btn,
+            &self.start_btn,
+            &self.stop_btn,
+            &self.restart_btn,
+            &self.enable_btn,
+        ] {
+            b.set_visible(has_selection);
+        }
         let Some(row) = self.selected() else {
             self.details_btn.set_sensitive(false);
             self.start_btn.set_sensitive(false);
@@ -817,7 +847,8 @@ impl ServicesView {
                 Ok(list) => *t.user.borrow_mut() = list,
                 Err(e) => (t.toast)(format!("User services: {}", describe(&e))),
             }
-            t.hint.set_visible(lists.mock);
+            // Mock data is announced by the banner; only the D-Bus fallback hint stays (A17).
+            t.hint.set_visible(lists.mock && lists.dbus_fallback);
             if lists.dbus_fallback {
                 t.hint.set_label("D-Bus unavailable — sample data");
                 t.hint.set_tooltip_text(Some(
@@ -896,7 +927,36 @@ impl ServicesView {
             }
         }
         self.update_summary();
+        self.update_empty();
         self.update_buttons();
+    }
+
+    fn update_empty(&self) {
+        let q = self.query.borrow().clone();
+        let filtered = !q.is_empty() || !self.active_filters.borrow().is_empty();
+        let any = (0..self.selection.n_items())
+            .filter_map(|i| self.selection.item(i).and_then(|o| row_of(&o)))
+            .any(|r| r.kind() != RowKind::Section);
+        let loaded = !self.system.borrow().is_empty() || !self.user.borrow().is_empty();
+        let show = filtered && !any && loaded;
+        if show {
+            self.empty.title.set_label("No matching services");
+            self.empty.text.set_label(&if q.is_empty() {
+                "Nothing matches the current filters.".to_owned()
+            } else {
+                format!("Nothing matches “{q}” with the current filters.")
+            });
+        }
+        self.empty.root.set_visible(show);
+    }
+
+    fn clear_filters(self: &Rc<Self>) {
+        self.search.set_text("");
+        self.active_filters.borrow_mut().clear();
+        self.filter.changed(gtk::FilterChange::Different);
+        self.update_summary();
+        self.update_empty();
+        self.update_empty();
     }
 
     fn update_summary(&self) {

@@ -7,10 +7,12 @@ mod actions;
 mod apps;
 mod devices;
 mod dialogs;
+mod empty;
 mod format;
 mod graph;
 mod history;
 mod mini;
+mod mock_tweaks;
 mod performance;
 mod row;
 mod services;
@@ -126,6 +128,10 @@ enum Msg {
     CloseSearch,
     ReloadServices,
     TogglePrivilegedReads(bool),
+    SetHighlight(bool),
+    SetSparklines(bool),
+    SystemThemeChanged,
+    OpenDevice(String),
     EndProcess(bool),
     Preferences,
     Shortcuts,
@@ -181,7 +187,8 @@ impl App {
     /// The full 15 minutes are loaded so sidebar sparklines (1 min) and every
     /// graph window can be sliced from the same data by timestamp.
     fn reload_history(&mut self) {
-        let samples = self.sampler.history(HistoryWindow::M15);
+        let mut samples = self.sampler.history(HistoryWindow::M15);
+        mock_tweaks::apply_history(&mut samples);
         devices::load_history(&mut self.history, &samples);
     }
 
@@ -196,6 +203,8 @@ impl App {
             mini.set_on_close(move |size| s.input(Msg::MiniClosed(size)));
             let s = self.sender.clone();
             mini.set_on_expand(move || s.input(Msg::LeaveMini));
+            let s = self.sender.clone();
+            mini.set_on_device(move |id| s.input(Msg::OpenDevice(id)));
             self.mini = Some(mini);
         }
         self.mini.clone()
@@ -225,13 +234,14 @@ impl App {
 
     fn view_opts(&self) -> ViewOpts {
         ViewOpts {
-            theme: self.settings.theme,
+            theme: theme::current_theme(),
             window: self.settings.graph_window,
             interval: self.settings.update_interval,
             units: UnitPrefs {
                 mem: self.settings.mem_unit,
                 net: self.settings.net_unit,
             },
+            sparklines: self.settings.sidebar_sparklines,
         }
     }
 
@@ -323,6 +333,8 @@ impl App {
         let s4 = self.sender.clone();
         let s5 = self.sender.clone();
         let s6 = self.sender.clone();
+        let s7 = self.sender.clone();
+        let s8 = self.sender.clone();
         dialogs::show_preferences(
             &self.window,
             &self.settings,
@@ -334,6 +346,8 @@ impl App {
                 on_mem_unit: Box::new(move |u| s4.input(Msg::SetMemUnit(u))),
                 on_net_unit: Box::new(move |u| s5.input(Msg::SetNetUnit(u))),
                 on_privileged: Box::new(move |v| s6.input(Msg::TogglePrivilegedReads(v))),
+                on_highlight: Box::new(move |v| s7.input(Msg::SetHighlight(v))),
+                on_sparklines: Box::new(move |v| s8.input(Msg::SetSparklines(v))),
             },
         )
     }
@@ -523,7 +537,12 @@ impl SimpleComponent for App {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let settings = Settings::load();
-        theme::apply(settings.theme);
+        theme::apply_choice(settings.theme, settings.last_dark_theme);
+        {
+            let s = sender.clone();
+            adw::StyleManager::default()
+                .connect_dark_notify(move |_| s.input(Msg::SystemThemeChanged));
+        }
 
         let toast_overlay = adw::ToastOverlay::new();
         let to_toast = {
@@ -554,6 +573,7 @@ impl SimpleComponent for App {
         apps.set_units(initial_units);
         services.set_units(initial_units);
         apps.set_columns_initial(settings.proc_columns);
+        apps.set_highlight(settings.highlight_usage);
         apps.apply_table_state(&apps::TableState {
             order: settings.proc_column_order.clone(),
             widths: settings.proc_column_widths.clone(),
@@ -715,12 +735,12 @@ impl SimpleComponent for App {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.append(&header);
         if mock {
-            let banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            banner.add_css_class("demo-banner");
-            let label = gtk::Label::new(Some("Sample data active (TM_MOCK=1)"));
-            label.set_xalign(0.0);
-            banner.append(&label);
-            content.append(&banner);
+            // P2: small badge in the header bar instead of a full-width banner.
+            let badge = gtk::Label::new(Some("Sample data"));
+            badge.add_css_class("demo-badge");
+            badge.set_tooltip_text(Some("Sample data active (TM_MOCK=1)"));
+            badge.set_valign(gtk::Align::Center);
+            header.pack_end(&badge);
         }
         content.append(&search_revealer);
         content.append(&stack);
@@ -728,6 +748,23 @@ impl SimpleComponent for App {
         toast_overlay.set_child(Some(&content));
         window.set_content(Some(&toast_overlay));
 
+        {
+            let keys = gtk::EventControllerKey::new();
+            let a = apps.clone();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if matches!(key, gtk::gdk::Key::Control_L | gtk::gdk::Key::Control_R) {
+                    a.set_ctrl_held(true);
+                }
+                glib::Propagation::Proceed
+            });
+            let a = apps.clone();
+            keys.connect_key_released(move |_, key, _, _| {
+                if matches!(key, gtk::gdk::Key::Control_L | gtk::gdk::Key::Control_R) {
+                    a.set_ctrl_held(false);
+                }
+            });
+            window.add_controller(keys);
+        }
         // Keyboard shortcuts.
         let keys = gtk::EventControllerKey::new();
         {
@@ -849,9 +886,11 @@ impl SimpleComponent for App {
                 while let Ok(s) = self.rx.try_recv() {
                     latest = Some(s);
                 }
-                if let Some(s) = latest {
+                if let Some(mut s) = latest {
+                    mock_tweaks::apply_snapshot(&mut s);
                     self.reload_history();
                     self.perf.update(&s, &self.history, self.view_opts());
+                    self.apps.set_mem_total(s.mem.total_bytes);
                     self.apps.update(&s.processes);
                     if let Some(mini) = self.mini.as_ref() {
                         if mini.is_visible() {
@@ -876,10 +915,19 @@ impl SimpleComponent for App {
                 self.reload_history();
                 self.refresh_views();
             }
+            Msg::SystemThemeChanged => {
+                if self.settings.theme == ThemeKind::System {
+                    theme::apply_choice(self.settings.theme, self.settings.last_dark_theme);
+                    self.refresh_views();
+                }
+            }
             Msg::SetTheme(t) => {
                 self.settings.theme = t;
+                if matches!(t, ThemeKind::Mocha | ThemeKind::Gray) {
+                    self.settings.last_dark_theme = t;
+                }
                 self.settings.save();
-                theme::apply(t);
+                theme::apply_choice(t, self.settings.last_dark_theme);
                 self.refresh_views();
                 if let (Some(mini), Some(snap)) = (self.mini.as_ref(), self.last_snapshot.as_ref())
                 {
@@ -930,6 +978,16 @@ impl SimpleComponent for App {
                 self.priv_action.set_state(&enable.to_variant());
                 self.apps.set_privileged_reads(enable);
             }
+            Msg::SetHighlight(v) => {
+                self.settings.highlight_usage = v;
+                self.settings.save();
+                self.apps.set_highlight(v);
+            }
+            Msg::SetSparklines(v) => {
+                self.settings.sidebar_sparklines = v;
+                self.settings.save();
+                self.refresh_views();
+            }
             Msg::EndProcess(force) => {
                 if self.tab == Tab::Processes {
                     if force {
@@ -964,6 +1022,10 @@ impl SimpleComponent for App {
                 }
             }
             Msg::LeaveMini => self.leave_mini(),
+            Msg::OpenDevice(id) => {
+                self.set_tab(Tab::Performance);
+                self.perf.select(&id);
+            }
             Msg::MiniClosed(size) => {
                 self.settings.mini_size = size;
                 self.settings.save();

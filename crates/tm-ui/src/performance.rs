@@ -7,8 +7,7 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use tm_core::Snapshot;
 
-use crate::devices::{self, Detail, Device, DeviceKind, EngineRow, ViewOpts};
-use crate::format;
+use crate::devices::{self, Detail, Device, DeviceKind, ViewOpts};
 use crate::graph::{self, GraphSpec, Rgb, Scale, SharedSpec};
 use crate::history::HistoryStore;
 use crate::settings::GraphWindow;
@@ -177,9 +176,17 @@ fn shared_detail_layout(
 type CoreData = Rc<RefCell<(Vec<Option<f64>>, usize, Rgb)>>;
 type WindowCb = RefCell<Option<Box<dyn Fn(GraphWindow)>>>;
 
+struct EngineTile {
+    data: CoreData,
+    value: gtk::Label,
+    area: gtk::DrawingArea,
+}
+
 struct CoreTile {
     data: CoreData,
     area: gtk::DrawingArea,
+    value: gtk::Label,
+    cell: gtk::Box,
 }
 
 /// Compact breakpoint: tighten padding and sidebar width on smaller windows.
@@ -212,8 +219,8 @@ pub struct PerformanceView {
     cores_grid: gtk::FlowBox,
     core_tiles: RefCell<Vec<CoreTile>>,
     engines_panel: gtk::Box,
-    engines_box: gtk::Box,
-    engine_rows: RefCell<Vec<(gtk::Label, gtk::Label, gtk::ProgressBar)>>,
+    engines_box: gtk::FlowBox,
+    engine_tiles: RefCell<Vec<EngineTile>>,
     facts: gtk::Box,
     fact_rows: RefCell<Vec<(gtk::Label, gtk::Label)>>,
 }
@@ -304,7 +311,13 @@ impl PerformanceView {
         let engines_title = gtk::Label::new(Some("GPU engines"));
         engines_title.set_xalign(0.0);
         engines_title.add_css_class("graph-title");
-        let engines_box = gtk::Box::new(gtk::Orientation::Vertical, space::XS);
+        let engines_box = gtk::FlowBox::new();
+        engines_box.set_selection_mode(gtk::SelectionMode::None);
+        engines_box.set_homogeneous(true);
+        engines_box.set_min_children_per_line(2);
+        engines_box.set_max_children_per_line(5);
+        engines_box.set_column_spacing(space::S as u32);
+        engines_box.set_row_spacing(space::S as u32);
         engines_panel.append(&engines_title);
         engines_panel.append(&engines_box);
         engines_panel.set_visible(false);
@@ -359,7 +372,7 @@ impl PerformanceView {
             core_tiles: RefCell::new(Vec::new()),
             engines_panel,
             engines_box,
-            engine_rows: RefCell::new(Vec::new()),
+            engine_tiles: RefCell::new(Vec::new()),
             facts,
             fact_rows: RefCell::new(Vec::new()),
         });
@@ -422,8 +435,8 @@ impl PerformanceView {
             self.facts.set_width_request(272);
             self.top_row.set_orientation(gtk::Orientation::Vertical);
             self.facts.set_hexpand(true);
-            self.cores_grid.set_min_children_per_line(3);
-            self.cores_grid.set_max_children_per_line(6);
+            self.cores_grid.set_min_children_per_line(4);
+            self.cores_grid.set_max_children_per_line(4);
         } else {
             self.root.remove_css_class("compact");
             self.detail_body.remove_css_class("compact");
@@ -445,6 +458,39 @@ impl PerformanceView {
         }
     }
 
+    /// Core tiles: 8 columns when the detail area is at least 1280 px wide, else 4.
+    fn apply_core_columns(&self, width: i32) {
+        let sidebar = match self.layout.get() {
+            Layout::Compact => 220,
+            Layout::Standard => 264,
+            Layout::Wide => 288,
+        };
+        let pad = if self.layout.get() == Layout::Compact {
+            32
+        } else {
+            48
+        };
+        let avail = (width - sidebar - pad).max(120);
+        let n = self.core_tiles.borrow().len() as u32;
+        let fits = |c: u32| (avail + 8) / c as i32 - 8 >= 120;
+        let fitting: Vec<u32> = [2u32, 4, 8, 16].into_iter().filter(|c| fits(*c)).collect();
+        let mut cols = fitting
+            .iter()
+            .copied()
+            .filter(|c| n > 0 && n.is_multiple_of(*c))
+            .max()
+            .or_else(|| fitting.iter().copied().max())
+            .unwrap_or(2);
+        if self.layout.get() == Layout::Compact {
+            cols = cols.min(4);
+        }
+        self.cores_grid.set_min_children_per_line(cols);
+        self.cores_grid.set_max_children_per_line(cols);
+        let ecol = cols.clamp(2, 5);
+        self.engines_box.set_min_children_per_line(2);
+        self.engines_box.set_max_children_per_line(ecol);
+    }
+
     /// Facts column: 272 px between 1040 and 1279 px window width.
     fn apply_facts_width(&self, width: i32) {
         if self.layout.get() == Layout::Standard {
@@ -457,6 +503,7 @@ impl PerformanceView {
         if width > 0 {
             self.set_layout(Layout::for_width(width));
             self.apply_facts_width(width);
+            self.apply_core_columns(width);
         }
     }
 
@@ -496,7 +543,7 @@ impl PerformanceView {
 
     pub fn update(self: &Rc<Self>, snap: &Snapshot, history: &HistoryStore, opts: ViewOpts) {
         let list = devices::devices(snap, history, opts);
-        self.sync_cards(&list);
+        self.sync_cards(&list, opts.sparklines);
         let sel = self.selected();
         let det = devices::detail(snap, history, &sel, opts).or_else(|| {
             list.first().and_then(|first| {
@@ -573,14 +620,59 @@ impl PerformanceView {
         }
     }
 
-    fn sync_cards(self: &Rc<Self>, list: &[Device]) {
+    fn sync_cards(self: &Rc<Self>, list: &[Device], opts_sparklines: bool) {
         let ids: Vec<String> = list.iter().map(|d| d.id.clone()).collect();
         if *self.order.borrow() != ids {
             while let Some(child) = self.sidebar.first_child() {
                 self.sidebar.remove(&child);
             }
             self.cards.borrow_mut().clear();
-            for d in list {
+            // Group devices: Compute (CPU, Memory, GPU), Storage, Network, Fans.
+            let groups: [(&str, &[devices::DeviceKind]); 4] = [
+                (
+                    "Compute",
+                    &[
+                        devices::DeviceKind::Cpu,
+                        devices::DeviceKind::Mem,
+                        devices::DeviceKind::Gpu,
+                    ],
+                ),
+                ("Storage", &[devices::DeviceKind::Disk]),
+                ("Network", &[devices::DeviceKind::Net]),
+                ("Fans", &[devices::DeviceKind::Fan]),
+            ];
+            let mut first_group = true;
+            for (label, kinds) in groups {
+                let members: Vec<&Device> =
+                    list.iter().filter(|d| kinds.contains(&d.kind)).collect();
+                if members.is_empty() {
+                    continue;
+                }
+                if members.len() > 1 {
+                    let l = gtk::Label::new(Some(label));
+                    l.set_xalign(0.0);
+                    l.add_css_class("sidebar-group");
+                    if first_group {
+                        l.add_css_class("first");
+                    }
+                    self.sidebar.append(&l);
+                } else if !first_group {
+                    let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                    spacer.add_css_class("sidebar-gap");
+                    self.sidebar.append(&spacer);
+                }
+                first_group = false;
+                for d in members {
+                    let card = self.make_card(d);
+                    self.sidebar.append(&card.button);
+                    self.cards.borrow_mut().insert(d.id.clone(), card);
+                }
+            }
+            // Unknown kinds (none today) still appear.
+            for d in list
+                .iter()
+                .filter(|d| !self.cards.borrow().contains_key(&d.id))
+            {
                 let card = self.make_card(d);
                 self.sidebar.append(&card.button);
                 self.cards.borrow_mut().insert(d.id.clone(), card);
@@ -604,6 +696,7 @@ impl PerformanceView {
                     s.2 = d.spark_scale;
                     s.3 = d.spark_capacity;
                 }
+                card.spark.set_visible(opts_sparklines);
                 card.spark.queue_draw();
             }
         }
@@ -708,16 +801,48 @@ impl PerformanceView {
                     });
                     let lbl = gtk::Label::new(Some(&format!("Core {i}")));
                     lbl.set_xalign(0.0);
+                    lbl.set_hexpand(true);
                     lbl.add_css_class("core-label");
+                    let value = gtk::Label::new(Some(crate::format::NA));
+                    value.set_xalign(1.0);
+                    value.add_css_class("core-value");
+                    let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                    head.append(&lbl);
+                    head.append(&value);
                     let cell = gtk::Box::new(gtk::Orientation::Vertical, 2);
                     cell.add_css_class("core-tile");
-                    cell.append(&lbl);
+                    cell.set_size_request(120, 64);
+                    cell.append(&head);
                     cell.append(&area);
+                    // P2: clicking a core highlights it.
+                    let click = gtk::GestureClick::new();
+                    {
+                        let c = cell.clone();
+                        click.connect_released(move |_, _, _, _| {
+                            if c.has_css_class("core-selected") {
+                                c.remove_css_class("core-selected");
+                            } else {
+                                c.add_css_class("core-selected");
+                            }
+                        });
+                    }
+                    cell.add_controller(click);
                     self.cores_grid.append(&cell);
-                    tiles.push(CoreTile { data, area });
+                    tiles.push(CoreTile {
+                        data,
+                        area,
+                        value,
+                        cell,
+                    });
                 }
             }
             for (tile, values) in tiles.iter().zip(&d.cores) {
+                let current = values.iter().rev().flatten().next().copied();
+                tile.value.set_label(&match current {
+                    Some(v) => format!("{}%", v.round() as i64),
+                    None => crate::format::NA.to_owned(),
+                });
+                let _ = &tile.cell;
                 let mut data = tile.data.borrow_mut();
                 data.0 = values.clone();
                 data.1 = d.core_capacity;
@@ -731,45 +856,61 @@ impl PerformanceView {
         self.sync_facts(&d.facts);
     }
 
-    fn sync_engines(&self, engines: &[EngineRow]) {
+    fn sync_engines(&self, engines: &[devices::EngineRow]) {
         if engines.is_empty() {
             self.engines_panel.set_visible(false);
             return;
         }
         self.engines_panel.set_visible(true);
-        let mut rows = self.engine_rows.borrow_mut();
-        if rows.len() != engines.len() {
+        let mut tiles = self.engine_tiles.borrow_mut();
+        if tiles.len() != engines.len() {
             while let Some(child) = self.engines_box.first_child() {
                 self.engines_box.remove(&child);
             }
-            rows.clear();
-            for _ in engines {
-                let line = gtk::Box::new(gtk::Orientation::Horizontal, space::M);
-                line.set_valign(gtk::Align::Center);
-                let name = gtk::Label::new(None);
+            tiles.clear();
+            for e in engines {
+                let data: CoreData = Rc::new(RefCell::new((Vec::new(), e.capacity, e.color)));
+                let area = gtk::DrawingArea::new();
+                area.set_content_height(40);
+                area.set_hexpand(true);
+                let dc = data.clone();
+                area.set_draw_func(move |_, cr, w, h| {
+                    let d = dc.borrow();
+                    let (w, h) = (f64::from(w), f64::from(h));
+                    let _ = cr.save();
+                    graph::clip_core(cr, w, h);
+                    graph::draw_spark(cr, w, h, &d.0, d.2, Scale::Fixed(100.0), d.1);
+                    let _ = cr.restore();
+                });
+                let name = gtk::Label::new(Some(&e.label));
                 name.set_xalign(0.0);
-                name.set_width_chars(14);
-                name.add_css_class("fact-label");
-                let bar = gtk::ProgressBar::new();
-                bar.set_hexpand(true);
-                bar.set_valign(gtk::Align::Center);
-                bar.add_css_class("engine-bar");
-                let pct = gtk::Label::new(None);
-                pct.set_xalign(1.0);
-                pct.set_width_chars(6);
-                pct.add_css_class("fact-value");
-                line.append(&name);
-                line.append(&bar);
-                line.append(&pct);
-                self.engines_box.append(&line);
-                rows.push((name, pct, bar));
+                name.set_hexpand(true);
+                name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                name.add_css_class("core-label");
+                let value = gtk::Label::new(None);
+                value.set_xalign(1.0);
+                value.add_css_class("core-value");
+                let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                head.append(&name);
+                head.append(&value);
+                let cell = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                cell.add_css_class("core-tile");
+                cell.set_size_request(160, 72);
+                cell.append(&head);
+                cell.append(&area);
+                self.engines_box.append(&cell);
+                tiles.push(EngineTile { data, value, area });
             }
         }
-        for ((name, pct, bar), e) in rows.iter().zip(engines) {
-            name.set_label(&e.label);
-            let clamped = e.pct.clamp(0.0, 100.0);
-            pct.set_label(&format::percent_detail(clamped));
-            bar.set_fraction(f64::from(clamped) / 100.0);
+        for (tile, e) in tiles.iter().zip(engines) {
+            tile.value
+                .set_label(&crate::format::percent_detail(e.pct.clamp(0.0, 100.0)));
+            let mut d = tile.data.borrow_mut();
+            d.0 = e.values.clone();
+            d.1 = e.capacity;
+            d.2 = e.color;
+            drop(d);
+            tile.area.queue_draw();
         }
     }
 

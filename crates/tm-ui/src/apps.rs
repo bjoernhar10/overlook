@@ -25,6 +25,82 @@ struct Node {
     kind: RowKind,
     data: ProcData,
     children: Vec<Node>,
+    app_id: Option<String>,
+}
+
+thread_local! {
+    static HEAT_ENABLED: Cell<bool> = const { Cell::new(true) };
+    static HEAT_MEM_TOTAL: Cell<u64> = const { Cell::new(0) };
+}
+
+thread_local! {
+    static ICON_CACHE: RefCell<HashMap<String, Option<String>>> = RefCell::new(HashMap::new());
+    static ICON_PENDING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static ICON_WAITERS: RefCell<HashMap<String, Vec<glib::WeakRef<Row>>>> = RefCell::new(HashMap::new());
+}
+
+/// Resolves an app icon off the UI thread and applies it to waiting rows.
+fn request_icon(row: &Row, app_id: &str) {
+    if let Some(hit) = ICON_CACHE.with(|c| c.borrow().get(app_id).cloned()) {
+        if let Some(icon) = hit {
+            row.set_icon(icon);
+        }
+        return;
+    }
+    ICON_WAITERS.with(|w| {
+        w.borrow_mut()
+            .entry(app_id.to_owned())
+            .or_default()
+            .push(row.downgrade());
+    });
+    let start = ICON_PENDING.with(|p| p.borrow_mut().insert(app_id.to_owned()));
+    if !start {
+        return;
+    }
+    let id = app_id.to_owned();
+    glib::spawn_future_local(async move {
+        let lookup = id.clone();
+        let icon = gio::spawn_blocking(move || crate::actions::app_display(&lookup, "").1)
+            .await
+            .ok()
+            .flatten();
+        ICON_CACHE.with(|c| c.borrow_mut().insert(id.clone(), icon.clone()));
+        ICON_PENDING.with(|p| p.borrow_mut().remove(&id));
+        let waiters = ICON_WAITERS.with(|w| w.borrow_mut().remove(&id).unwrap_or_default());
+        if let Some(icon) = icon {
+            for w in waiters {
+                if let Some(r) = w.upgrade() {
+                    r.set_icon(icon.clone());
+                }
+            }
+        }
+    });
+}
+
+/// P2 heat coloring: cell background in the device color, alpha 0 at <= 10 %,
+/// linear up to 0.14 at 100 %.
+fn apply_heat(label: &gtk::Label, row: &Row, cpu: bool) {
+    for i in 1..=7 {
+        label.remove_css_class(&format!("heat-{}-{i}", if cpu { "cpu" } else { "mem" }));
+    }
+    if !HEAT_ENABLED.with(Cell::get) || row.kind() == RowKind::Section {
+        return;
+    }
+    let d = row.proc();
+    let frac = if cpu {
+        d.cpu.map(|c| c / 100.0)
+    } else {
+        let total = HEAT_MEM_TOTAL.with(Cell::get);
+        (total > 0).then_some(d.mem as f64 / total as f64)
+    };
+    let Some(frac) = frac else { return };
+    if frac <= 0.10 {
+        return;
+    }
+    let level = (((frac.min(1.0) - 0.10) / 0.90) * 7.0)
+        .ceil()
+        .clamp(1.0, 7.0) as i32;
+    label.add_css_class(&format!("heat-{}-{level}", if cpu { "cpu" } else { "mem" }));
 }
 
 #[allow(clippy::type_complexity)]
@@ -73,6 +149,7 @@ fn leaf(prefix: &str, p: &ProcInfo, children: Vec<Node>) -> Node {
             count: 1,
         },
         children,
+        app_id: None,
     }
 }
 
@@ -150,6 +227,7 @@ fn build_tree(processes: &[ProcInfo]) -> Vec<Node> {
                 ..Default::default()
             },
             children: if count > 1 { children } else { vec![] },
+            app_id: Some(id.clone()),
         });
     }
 
@@ -184,6 +262,7 @@ fn build_tree(processes: &[ProcInfo]) -> Vec<Node> {
                 ..Default::default()
             },
             children: apps,
+            app_id: None,
         },
         Node {
             key: "section:procs".into(),
@@ -194,6 +273,7 @@ fn build_tree(processes: &[ProcInfo]) -> Vec<Node> {
                 ..Default::default()
             },
             children: tree,
+            app_id: None,
         },
     ]
 }
@@ -425,6 +505,12 @@ fn sync_level(
             })
             .clone();
         apply(&row, n, units);
+        if let Some(id) = &n.app_id {
+            if row.app_id() != *id {
+                row.set_app_id(id);
+                request_icon(&row, id);
+            }
+        }
         if !n.children.is_empty() {
             let child_store = row.ensure_children();
             sync_level(&child_store, &n.children, registry, units);
@@ -512,10 +598,12 @@ pub struct AppsView {
     root_store: gio::ListStore,
     registry: RefCell<HashMap<String, Row>>,
     selection: gtk::SingleSelection,
+    empty: crate::empty::EmptyState,
     columns: Vec<(SortCol, gtk::ColumnViewColumn)>,
     view: gtk::ColumnView,
     columns_btn: glib::WeakRef<gtk::Button>,
     column_checks: RefCell<Vec<(SortCol, gtk::CheckButton)>>,
+    chooser_list: RefCell<Option<gtk::Box>>,
     column_popover: gtk::Popover,
     context_popover: RefCell<Option<gtk::PopoverMenu>>,
     proc_columns: Cell<ProcColumns>,
@@ -526,6 +614,11 @@ pub struct AppsView {
     on_table_changed: RefCell<Option<Box<dyn Fn(TableState)>>>,
     column_order: RefCell<Vec<SortCol>>,
     applying_table: Cell<bool>,
+    /// Sorting is paused while a menu is open or Ctrl is held.
+    sort_paused: Cell<bool>,
+    ctrl_held: Cell<bool>,
+    menu_open: Cell<u32>,
+    frozen_order: RefCell<Vec<String>>,
     sort: RefCell<(SortCol, bool)>,
     query: Rc<RefCell<String>>,
     filter: gtk::CustomFilter,
@@ -536,6 +629,8 @@ pub struct AppsView {
     terminate_btn: gtk::Button,
     kill_btn: gtk::Button,
     units: Cell<UnitPrefs>,
+    highlight: Cell<bool>,
+    mem_total: Cell<u64>,
     summary: gtk::Label,
     toast: Box<dyn Fn(String)>,
     #[allow(clippy::type_complexity)]
@@ -638,8 +733,15 @@ impl AppsView {
                     label.set_tooltip_text(Some("Share of total CPU capacity"));
                 }
                 if is_name {
+                    let cell = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                    let icon = gtk::Image::new();
+                    icon.set_pixel_size(16);
+                    icon.add_css_class("app-icon");
+                    icon.set_visible(false);
+                    cell.append(&icon);
+                    cell.append(&label);
                     let expander = gtk::TreeExpander::new();
-                    expander.set_child(Some(&label));
+                    expander.set_child(Some(&cell));
                     item.set_child(Some(&expander));
                 } else {
                     item.set_child(Some(&label));
@@ -661,9 +763,28 @@ impl AppsView {
                         return;
                     };
                     exp.set_list_row(Some(&tlr));
-                    let Some(label) = exp.child().and_downcast::<gtk::Label>() else {
+                    let Some(cell) = exp.child().and_downcast::<gtk::Box>() else {
                         return;
                     };
+                    let Some(icon) = cell.first_child().and_downcast::<gtk::Image>() else {
+                        return;
+                    };
+                    let Some(label) = icon.next_sibling().and_downcast::<gtk::Label>() else {
+                        return;
+                    };
+                    let ib = row
+                        .bind_property("icon", &icon, "visible")
+                        .transform_to(|_, v: String| Some((!v.is_empty()).to_value()))
+                        .sync_create()
+                        .build();
+                    let isrc = row
+                        .bind_property("icon", &icon, "icon-name")
+                        .sync_create()
+                        .build();
+                    unsafe {
+                        item.set_data("tm-icon-binding", ib);
+                        item.set_data("tm-icon-src", isrc);
+                    }
                     label
                 } else {
                     let Some(label) = item.child().and_downcast::<gtk::Label>() else {
@@ -683,6 +804,9 @@ impl AppsView {
                 }
                 if !is_cpu {
                     crate::theme::bind_tooltip(&label);
+                }
+                if is_cpu || prop == "c3" {
+                    apply_heat(&label, &row, is_cpu);
                 }
                 let binding = row
                     .bind_property(&prop, &label, "label")
@@ -732,6 +856,11 @@ impl AppsView {
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_child(Some(&view));
         scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        let empty = crate::empty::EmptyState::new("Clear search");
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&scroll));
+        overlay.add_overlay(&empty.root);
+        let scroll = overlay;
         crate::theme::align_numeric_headers(
             &view,
             &[1, 3, 4, 5, 6, 7, 8],
@@ -801,10 +930,12 @@ impl AppsView {
             root_store,
             registry: RefCell::new(HashMap::new()),
             selection: selection.clone(),
+            empty,
             columns,
             view: view.clone(),
             columns_btn: columns_btn.downgrade(),
             column_checks: RefCell::new(Vec::new()),
+            chooser_list: RefCell::new(None),
             column_popover: gtk::Popover::new(),
             context_popover: RefCell::new(None),
             proc_columns: Cell::new(ProcColumns::default()),
@@ -813,6 +944,10 @@ impl AppsView {
             on_table_changed: RefCell::new(None),
             column_order: RefCell::new(COLUMN_DEFS.iter().map(|(c, ..)| *c).collect()),
             applying_table: Cell::new(false),
+            sort_paused: Cell::new(false),
+            ctrl_held: Cell::new(false),
+            menu_open: Cell::new(0),
+            frozen_order: RefCell::new(Vec::new()),
             sort: RefCell::new((SortCol::Mem, true)),
             query,
             filter,
@@ -823,6 +958,8 @@ impl AppsView {
             terminate_btn: terminate_btn.clone(),
             kill_btn: kill_btn.clone(),
             units: Cell::new(UnitPrefs::default()),
+            highlight: Cell::new(true),
+            mem_total: Cell::new(0),
             summary,
             toast: Box::new(toast),
             on_priv_changed: RefCell::new(None),
@@ -845,7 +982,15 @@ impl AppsView {
                     return;
                 };
                 if let Some((kind, _)) = t.columns.iter().find(|(_, c)| *c == col) {
-                    let desc = s.primary_sort_order() == gtk::SortType::Descending;
+                    let mut desc = s.primary_sort_order() == gtk::SortType::Descending;
+                    let (prev, _) = *t.sort.borrow();
+                    let numeric = !matches!(kind, SortCol::Name | SortCol::User);
+                    // Numeric columns sort descending on first click.
+                    if numeric && prev != *kind && !desc && !t.applying_table.get() {
+                        t.view.sort_by_column(Some(&col), gtk::SortType::Descending);
+                        return;
+                    }
+                    desc = s.primary_sort_order() == gtk::SortType::Descending;
                     *t.sort.borrow_mut() = (*kind, desc);
                     t.rebuild();
                     t.notify_table();
@@ -876,6 +1021,14 @@ impl AppsView {
             search.connect_search_changed(move |e| {
                 if let Some(t) = t.upgrade() {
                     t.set_query(&e.text());
+                }
+            });
+        }
+        {
+            let t = Rc::downgrade(&this);
+            this.empty.button.connect_clicked(move |_| {
+                if let Some(t) = t.upgrade() {
+                    t.search.set_text("");
                 }
             });
         }
@@ -925,7 +1078,11 @@ impl AppsView {
             view.insert_action_group("proc", Some(&action_group));
 
             let menu = gio::Menu::new();
-            menu.append(Some("Details"), Some("proc.details"));
+            let sec_details = gio::Menu::new();
+            let details_item = gio::MenuItem::new(Some("Details"), Some("proc.details"));
+            details_item.set_attribute_value("accel", Some(&"Return".to_variant()));
+            sec_details.append_item(&details_item);
+            menu.append_section(None, &sec_details);
             let priority_action = gio::SimpleAction::new("priority", Some(glib::VariantTy::STRING));
             {
                 let weak = Rc::downgrade(&this);
@@ -945,8 +1102,12 @@ impl AppsView {
             action_group.add_action(&priority_action);
 
             let sec_actions = gio::Menu::new();
-            sec_actions.append(Some("End"), Some("proc.end"));
-            sec_actions.append(Some("Force end"), Some("proc.kill"));
+            let end_item = gio::MenuItem::new(Some("End"), Some("proc.end"));
+            end_item.set_attribute_value("accel", Some(&"Delete".to_variant()));
+            sec_actions.append_item(&end_item);
+            let kill_item = gio::MenuItem::new(Some("Force end"), Some("proc.kill"));
+            kill_item.set_attribute_value("accel", Some(&"<Shift>Delete".to_variant()));
+            sec_actions.append_item(&kill_item);
             let prio = gio::Menu::new();
             for p in Priority::ALL {
                 let item = gio::MenuItem::new(Some(&p.menu_label()), None);
@@ -965,7 +1126,9 @@ impl AppsView {
             menu.append_section(None, &sec_actions);
             let sec_util = gio::Menu::new();
             sec_util.append(Some("Open file location"), Some("proc.open-location"));
-            sec_util.append(Some("Copy PID"), Some("proc.copy-pid"));
+            let copy_pid = gio::MenuItem::new(Some("Copy PID"), Some("proc.copy-pid"));
+            copy_pid.set_attribute_value("accel", Some(&"<Control>c".to_variant()));
+            sec_util.append_item(&copy_pid);
             sec_util.append(Some("Copy command line"), Some("proc.copy-cmd"));
             menu.append_section(None, &sec_util);
 
@@ -988,6 +1151,21 @@ impl AppsView {
                 }
             });
             view.add_controller(gesture);
+            let popover_for_pause = (*this.context_popover.borrow()).clone().unwrap();
+            let weak = Rc::downgrade(&this);
+            popover_for_pause.connect_closed(move |_| {
+                if let Some(t) = weak.upgrade() {
+                    t.menu_closed();
+                }
+            });
+            let weak = Rc::downgrade(&this);
+            popover_for_pause.connect_visible_notify(move |p| {
+                if p.is_visible() {
+                    if let Some(t) = weak.upgrade() {
+                        t.menu_opened();
+                    }
+                }
+            });
         }
         {
             let t = Rc::downgrade(&this);
@@ -1002,41 +1180,15 @@ impl AppsView {
         {
             let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
             content.add_css_class("column-chooser");
+            content.set_size_request(240, -1);
             let title = gtk::Label::new(Some("Columns"));
             title.set_xalign(0.0);
             title.add_css_class("graph-title");
             content.append(&title);
-            let mut checks = Vec::new();
-            for (col, label, _, _) in COLUMN_DEFS.iter().filter(|(c, ..)| *c != SortCol::Name) {
-                let check = gtk::CheckButton::with_label(label);
-                let weak = Rc::downgrade(&this);
-                let col = *col;
-                check.connect_toggled(move |c| {
-                    if let Some(t) = weak.upgrade() {
-                        t.on_column_toggled(col, c.is_active());
-                    }
-                });
-                check.set_hexpand(true);
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-                row.append(&check);
-                for (icon, delta, tip) in [
-                    ("go-up-symbolic", -1, "Move left"),
-                    ("go-down-symbolic", 1, "Move right"),
-                ] {
-                    let b = gtk::Button::from_icon_name(icon);
-                    b.add_css_class("flat");
-                    b.set_tooltip_text(Some(tip));
-                    let weak = Rc::downgrade(&this);
-                    b.connect_clicked(move |_| {
-                        if let Some(t) = weak.upgrade() {
-                            t.move_column(col, delta);
-                        }
-                    });
-                    row.append(&b);
-                }
-                content.append(&row);
-                checks.push((col, check));
-            }
+            let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            list.add_css_class("column-chooser-list");
+            content.append(&list);
+            *this.chooser_list.borrow_mut() = Some(list);
             let reset = gtk::Button::with_label("Reset to default");
             reset.add_css_class("action");
             reset.set_margin_top(4);
@@ -1060,13 +1212,33 @@ impl AppsView {
                     }
                 });
             }
+            let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+            sep.set_margin_top(8);
+            content.append(&sep);
+            reset.add_css_class("flat");
             content.append(&reset);
             this.column_popover.set_child(Some(&content));
             this.column_popover.set_has_arrow(false);
+            {
+                let weak = Rc::downgrade(&this);
+                this.column_popover.connect_closed(move |_| {
+                    if let Some(t) = weak.upgrade() {
+                        t.menu_closed();
+                    }
+                });
+                let weak = Rc::downgrade(&this);
+                this.column_popover.connect_visible_notify(move |p| {
+                    if p.is_visible() {
+                        if let Some(t) = weak.upgrade() {
+                            t.menu_opened();
+                        }
+                    }
+                });
+            }
             this.column_popover.set_parent(&view);
             let pop_destroy = this.column_popover.clone();
             view.connect_destroy(move |_| pop_destroy.unparent());
-            *this.column_checks.borrow_mut() = checks;
+            this.rebuild_chooser();
         }
         // Right-click on the column header opens the column chooser.
         {
@@ -1229,6 +1401,30 @@ impl AppsView {
     }
 
     /// Moves a column one position left (-1) or right (+1). Name stays first.
+    fn menu_opened(self: &Rc<Self>) {
+        self.menu_open.set(self.menu_open.get() + 1);
+        self.update_pause();
+    }
+
+    fn menu_closed(self: &Rc<Self>) {
+        self.menu_open.set(self.menu_open.get().saturating_sub(1));
+        self.update_pause();
+    }
+
+    fn update_pause(self: &Rc<Self>) {
+        let paused = self.menu_open.get() > 0 || self.ctrl_held.get();
+        if self.sort_paused.replace(paused) != paused && !paused {
+            self.rebuild();
+        }
+    }
+
+    /// Tracks Ctrl so sorting pauses while it is held.
+    pub fn set_ctrl_held(self: &Rc<Self>, held: bool) {
+        if self.ctrl_held.replace(held) != held {
+            self.update_pause();
+        }
+    }
+
     pub fn move_column(&self, kind: SortCol, delta: i32) {
         if kind == SortCol::Name {
             return;
@@ -1325,7 +1521,126 @@ impl AppsView {
     }
 
     /// Opens the column chooser (used by screenshots).
-    pub fn show_column_chooser(&self) {
+    /// Rebuilds the chooser rows in the current column order with drag handles.
+    fn rebuild_chooser(self: &Rc<Self>) {
+        let Some(list) = self.chooser_list.borrow().clone() else {
+            return;
+        };
+        while let Some(child) = list.first_child() {
+            list.remove(&child);
+        }
+        let mut checks = Vec::new();
+        let order = self.column_order.borrow().clone();
+        let cols = self.proc_columns.get();
+        for col in order {
+            let label = COLUMN_DEFS
+                .iter()
+                .find(|(c, ..)| *c == col)
+                .map(|(_, l, ..)| *l)
+                .unwrap_or("");
+            let check = gtk::CheckButton::with_label(label);
+            check.set_hexpand(true);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            row.add_css_class("column-chooser-row");
+            row.append(&check);
+            if col == SortCol::Name {
+                check.set_active(true);
+                check.set_sensitive(false);
+                row.set_opacity(0.5);
+            } else {
+                check.set_active(col.visible(&cols));
+                let weak = Rc::downgrade(self);
+                check.connect_toggled(move |c| {
+                    if let Some(t) = weak.upgrade() {
+                        t.on_column_toggled(col, c.is_active());
+                    }
+                });
+                let handle = gtk::Label::new(Some("⠿"));
+                handle.add_css_class("drag-handle");
+                handle.set_tooltip_text(Some("Drag to reorder, or Alt+Up/Down"));
+                handle.set_focusable(true);
+                row.append(&handle);
+
+                let drag = gtk::DragSource::new();
+                drag.set_actions(gtk::gdk::DragAction::MOVE);
+                let key = col.key().to_owned();
+                drag.connect_prepare(move |_, _, _| {
+                    Some(gtk::gdk::ContentProvider::for_value(&key.to_value()))
+                });
+                handle.add_controller(drag);
+
+                let keys = gtk::EventControllerKey::new();
+                let weak = Rc::downgrade(self);
+                keys.connect_key_pressed(move |_, key, _, mods| {
+                    if !mods.contains(gtk::gdk::ModifierType::ALT_MASK) {
+                        return gtk::glib::Propagation::Proceed;
+                    }
+                    let delta = match key {
+                        gtk::gdk::Key::Up => -1,
+                        gtk::gdk::Key::Down => 1,
+                        _ => return gtk::glib::Propagation::Proceed,
+                    };
+                    if let Some(t) = weak.upgrade() {
+                        t.move_column(col, delta);
+                        t.rebuild_chooser();
+                    }
+                    gtk::glib::Propagation::Stop
+                });
+                handle.add_controller(keys);
+            }
+            let drop = gtk::DropTarget::new(String::static_type(), gtk::gdk::DragAction::MOVE);
+            let weak = Rc::downgrade(self);
+            drop.connect_drop(move |_, value, _, _| {
+                let Ok(src) = value.get::<String>() else {
+                    return false;
+                };
+                let Some(t) = weak.upgrade() else {
+                    return false;
+                };
+                let Some(src) = COLUMN_DEFS
+                    .iter()
+                    .map(|(c, ..)| *c)
+                    .find(|c| c.key() == src)
+                else {
+                    return false;
+                };
+                t.move_column_to(src, col);
+                t.rebuild_chooser();
+                true
+            });
+            row.add_controller(drop);
+            list.append(&row);
+            checks.push((col, check));
+        }
+        *self.column_checks.borrow_mut() = checks;
+    }
+
+    /// Moves column `src` to the position of column `target`.
+    fn move_column_to(&self, src: SortCol, target: SortCol) {
+        if src == SortCol::Name || src == target {
+            return;
+        }
+        let mut order = self.column_order.borrow().clone();
+        let (Some(from), Some(mut to)) = (
+            order.iter().position(|c| *c == src),
+            order.iter().position(|c| *c == target),
+        ) else {
+            return;
+        };
+        let item = order.remove(from);
+        if target == SortCol::Name {
+            to = 1;
+        } else if from < to {
+            // position shifts after removal; keep intended slot
+        }
+        let to = to.min(order.len()).max(1);
+        order.insert(to, item);
+        *self.column_order.borrow_mut() = order.clone();
+        self.reorder_columns(&order);
+        self.notify_table();
+    }
+
+    pub fn show_column_chooser(self: &Rc<Self>) {
         self.column_popover.set_position(gtk::PositionType::Top);
         if let Some(btn) = self.columns_btn.upgrade() {
             if self.column_popover.parent().as_ref() != Some(btn.upcast_ref::<gtk::Widget>()) {
@@ -1333,13 +1648,15 @@ impl AppsView {
                 self.column_popover.set_parent(&btn);
             }
         }
+        self.rebuild_chooser();
         self.column_popover.popup();
     }
 
-    fn show_column_chooser_at(&self, x: f64, y: f64) {
+    fn show_column_chooser_at(self: &Rc<Self>, x: f64, y: f64) {
         self.column_popover
             .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         self.column_popover.set_position(gtk::PositionType::Bottom);
+        self.rebuild_chooser();
         self.column_popover.popup();
     }
 
@@ -1396,6 +1713,7 @@ impl AppsView {
         *self.query.borrow_mut() = text.clone();
         self.tree.set_autoexpand(!text.is_empty());
         self.filter.changed(gtk::FilterChange::Different);
+        self.update_empty();
     }
 
     #[allow(dead_code)]
@@ -1411,15 +1729,46 @@ impl AppsView {
         let enabled = self
             .selected_row()
             .is_some_and(|r| r.kind() != RowKind::Section && !r.proc().pids.is_empty());
-        self.details_btn.set_sensitive(enabled);
-        self.terminate_btn.set_sensitive(enabled);
-        self.kill_btn.set_sensitive(enabled);
+        // Without a selection the action buttons are hidden instead of disabled (A15).
+        for b in [&self.details_btn, &self.terminate_btn, &self.kill_btn] {
+            b.set_sensitive(enabled);
+            b.set_visible(enabled);
+        }
+    }
+
+    pub fn set_highlight(self: &Rc<Self>, on: bool) {
+        HEAT_ENABLED.with(|c| c.set(on));
+        if self.highlight.replace(on) != on {
+            self.rebuild();
+        }
+    }
+
+    pub fn set_mem_total(&self, total: u64) {
+        HEAT_MEM_TOTAL.with(|c| c.set(total));
+        self.mem_total.set(total);
     }
 
     pub fn set_units(self: &Rc<Self>, units: UnitPrefs) {
         if self.units.replace(units) != units {
             self.rebuild();
         }
+    }
+
+    /// Ends a single process by PID (from the details dialog footer).
+    fn end_pid(self: &Rc<Self>, pid: i32) {
+        let data = ProcData {
+            name: self
+                .last
+                .borrow()
+                .iter()
+                .find(|p| p.pid == pid)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| pid.to_string()),
+            pid: Some(pid),
+            pids: vec![pid],
+            ..Default::default()
+        };
+        self.perform_end(data, KillMode::Terminate);
     }
 
     pub fn end_selected_term(self: &Rc<Self>) {
@@ -1430,7 +1779,7 @@ impl AppsView {
         self.end_selected(KillMode::Kill);
     }
 
-    pub fn show_selected_details(&self) {
+    pub fn show_selected_details(self: &Rc<Self>) {
         let Some(row) = self.selected_row() else {
             return;
         };
@@ -1441,7 +1790,7 @@ impl AppsView {
         self.show_details_for_pid(pid);
     }
 
-    pub fn show_details_for_pid(&self, pid: i32) {
+    pub fn show_details_for_pid(self: &Rc<Self>, pid: i32) {
         let Some(win) = self.window.upgrade() else {
             return;
         };
@@ -1452,7 +1801,18 @@ impl AppsView {
             (self.toast)("No longer running".into());
             return;
         }
-        dialogs::show_process_details(&win, &details, self.units.get());
+        let end_cb: Option<Box<dyn Fn()>> = if details.pid > 0 {
+            let t = Rc::downgrade(self);
+            let pid = details.pid;
+            Some(Box::new(move || {
+                if let Some(t) = t.upgrade() {
+                    t.end_pid(pid);
+                }
+            }))
+        } else {
+            None
+        };
+        dialogs::show_process_details(&win, &details, self.units.get(), end_cb);
     }
 
     pub fn first_pid(&self) -> Option<i32> {
@@ -1727,8 +2087,31 @@ impl AppsView {
         let selected_key = self.selected_row().map(|r| r.key());
         let mut nodes = build_tree(processes);
         let (col, desc) = *self.sort.borrow();
-        for section in nodes.iter_mut() {
-            sort_nodes(&mut section.children, col, desc);
+        if self.sort_paused.get() && !self.frozen_order.borrow().is_empty() {
+            let frozen = self.frozen_order.borrow().clone();
+            let rank = |k: &str| frozen.iter().position(|f| f == k).unwrap_or(usize::MAX);
+            fn keep(nodes: &mut [Node], rank: &dyn Fn(&str) -> usize) {
+                nodes.sort_by_key(|n| rank(&n.key));
+                for n in nodes.iter_mut() {
+                    keep(&mut n.children, rank);
+                }
+            }
+            for section in nodes.iter_mut() {
+                keep(&mut section.children, &rank);
+            }
+        } else {
+            for section in nodes.iter_mut() {
+                sort_nodes(&mut section.children, col, desc);
+            }
+            let mut frozen = Vec::new();
+            fn collect(nodes: &[Node], out: &mut Vec<String>) {
+                for n in nodes {
+                    out.push(n.key.clone());
+                    collect(&n.children, out);
+                }
+            }
+            collect(&nodes, &mut frozen);
+            *self.frozen_order.borrow_mut() = frozen;
         }
         {
             let mut registry = self.registry.borrow_mut();
@@ -1761,6 +2144,22 @@ impl AppsView {
             .set_label(&format!("{} processes, {} in apps", processes.len(), apps));
         self.update_priv_banner(processes);
         self.update_buttons();
+        self.update_empty();
+    }
+
+    fn update_empty(&self) {
+        let q = self.query.borrow().clone();
+        let any = (0..self.selection.n_items())
+            .filter_map(|i| self.selection.item(i).and_then(|o| row_of(&o)))
+            .any(|r| r.kind() != RowKind::Section);
+        let show = !q.is_empty() && !any && !self.last.borrow().is_empty();
+        if show {
+            self.empty.title.set_label("No matching processes");
+            self.empty
+                .text
+                .set_label(&format!("Nothing matches “{q}”."));
+        }
+        self.empty.root.set_visible(show);
     }
 
     fn restore_selection(&self, key: &str) {

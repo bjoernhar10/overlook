@@ -16,6 +16,8 @@ pub struct PrefCallbacks {
     pub on_mem_unit: Box<dyn Fn(MemUnit)>,
     pub on_net_unit: Box<dyn Fn(NetUnit)>,
     pub on_privileged: Box<dyn Fn(bool)>,
+    pub on_highlight: Box<dyn Fn(bool)>,
+    pub on_sparklines: Box<dyn Fn(bool)>,
 }
 
 pub fn show_preferences(
@@ -26,8 +28,8 @@ pub fn show_preferences(
 ) -> adw::PreferencesDialog {
     let dialog = adw::PreferencesDialog::builder()
         .title("Preferences")
-        .content_width(480)
-        .content_height(520)
+        .content_width(520)
+        .content_height(560)
         .build();
 
     let page = adw::PreferencesPage::new();
@@ -43,17 +45,36 @@ pub fn show_preferences(
         .selected(match current.theme {
             ThemeKind::Mocha => 0,
             ThemeKind::Gray => 1,
+            ThemeKind::Latte => 2,
+            ThemeKind::System => 3,
         })
         .build();
     let on_theme = cb.on_theme;
     theme_row.connect_selected_notify(move |r| {
         let kind = match r.selected() {
             1 => ThemeKind::Gray,
+            2 => ThemeKind::Latte,
+            3 => ThemeKind::System,
             _ => ThemeKind::Mocha,
         };
         on_theme(kind);
     });
     appearance.add(&theme_row);
+    let highlight_row = adw::SwitchRow::builder()
+        .title("Highlight resource usage")
+        .subtitle("Tint CPU and memory cells by usage")
+        .active(current.highlight_usage)
+        .build();
+    let on_highlight = cb.on_highlight;
+    highlight_row.connect_active_notify(move |r| on_highlight(r.is_active()));
+    appearance.add(&highlight_row);
+    let spark_row = adw::SwitchRow::builder()
+        .title("Show sidebar sparklines")
+        .active(current.sidebar_sparklines)
+        .build();
+    let on_sparklines = cb.on_sparklines;
+    spark_row.connect_active_notify(move |r| on_sparklines(r.is_active()));
+    appearance.add(&spark_row);
     page.add(&appearance);
 
     // Monitoring
@@ -208,6 +229,15 @@ impl PropertyList {
         v.set_valign(gtk::Align::Center);
         v.set_hexpand(true);
         v.set_selectable(true);
+        // Selectable labels select all text when they receive focus; clear that
+        // initial selection so "Name" is not highlighted when the dialog opens (M2).
+        v.connect_has_focus_notify(|l| {
+            if l.has_focus() {
+                let l = l.clone();
+                gtk::glib::idle_add_local_once(move || l.select_region(0, 0));
+            }
+        });
+        v.connect_map(|l| l.select_region(0, 0));
         v.set_wrap(true);
         v.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         v.add_css_class("prop-value");
@@ -258,6 +288,7 @@ fn detail_shell(
     let scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .overlay_scrolling(false)
         .child(content)
         .build();
     let view = adw::ToolbarView::new();
@@ -271,6 +302,7 @@ pub fn show_process_details(
     parent: &impl IsA<gtk::Widget>,
     d: &ProcessDetails,
     units: UnitPrefs,
+    on_end: Option<Box<dyn Fn()>>,
 ) -> adw::Dialog {
     let content = gtk::Box::new(gtk::Orientation::Vertical, space::L);
 
@@ -292,11 +324,9 @@ pub fn show_process_details(
             .map_or_else(|| NA.to_owned(), crate::actions::priority_text),
         false,
     );
-    overview.add(
-        "Open files",
-        &d.open_fds.map_or_else(|| NA.to_owned(), |n| n.to_string()),
-        false,
-    );
+    if let Some(n) = d.open_fds {
+        overview.add("Open files", &n.to_string(), false);
+    }
     content.append(overview.widget());
 
     let res = PropertyList::group("Resources");
@@ -340,6 +370,35 @@ pub fn show_process_details(
         None => format!("PID {}", d.pid),
     };
     let dialog = detail_shell(&d.name, &subtitle, 560, 600, &content);
+    // Footer: "End process" (danger) left, "Close" right.
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, space::S);
+    footer.add_css_class("dialog-footer");
+    let end = gtk::Button::with_label("End process");
+    end.add_css_class("action");
+    end.add_css_class("danger");
+    end.set_sensitive(d.pid > 0 && on_end.is_some());
+    let close = gtk::Button::with_label("Close");
+    close.add_css_class("action");
+    close.set_hexpand(true);
+    close.set_halign(gtk::Align::End);
+    footer.append(&end);
+    footer.append(&close);
+    if let Some(tv) = dialog.child().and_downcast::<adw::ToolbarView>() {
+        tv.add_bottom_bar(&footer);
+    }
+    {
+        let dlg = dialog.clone();
+        close.connect_clicked(move |_| {
+            dlg.close();
+        });
+    }
+    if let Some(cb) = on_end {
+        let dlg = dialog.clone();
+        end.connect_clicked(move |_| {
+            dlg.close();
+            cb();
+        });
+    }
     dialog.present(Some(parent));
     dialog
 }

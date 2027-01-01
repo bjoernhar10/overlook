@@ -52,7 +52,7 @@ headerbar.top-bar {
   font-weight: 500;
   font-size: 13px;
   box-shadow: none;
-  transition: background-color 100ms ease, color 100ms ease;
+  transition: background-color 100ms cubic-bezier(0.2, 0, 0, 1), color 100ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .tab-btn:hover {
@@ -483,9 +483,13 @@ columnview.data-view > listview > row > cell {
 
 .unit-kind {
   color: @c-muted;
-  padding: 0;
+  padding: 1px 6px;
+  margin-left: 0;
   font-size: 11px;
   font-weight: 400;
+  background-color: @c-surface0;
+  border-radius: 4px;
+  min-height: 18px;
 }
 
 .filter-bar {
@@ -565,7 +569,7 @@ button.action {
   font-size: 12px;
   font-weight: 500;
   box-shadow: none;
-  transition: background-color 100ms ease, color 100ms ease;
+  transition: background-color 100ms cubic-bezier(0.2, 0, 0, 1), color 100ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 button.action:hover {
@@ -721,4 +725,145 @@ toast {
   border-radius: @r-item;
   background-color: @c-mantle;
   border: 1px solid @c-border;
+}
+
+
+/* Sidebar groups (P1, A3) */
+.sidebar-group {
+  color: @c-muted;
+  font-size: 11px;
+  font-weight: 400;
+  min-height: 24px;
+  padding-left: 12px;
+  margin-top: 10px;
+}
+.sidebar-group.first {
+  margin-top: 0;
+}
+.sidebar-gap {
+  min-height: 10px;
+}
+
+.core-value {
+  color: @c-text;
+  font-size: 11px;
+  font-feature-settings: "tnum" 1;
+}
+.core-tile.core-selected {
+  background-color: @c-surface0;
+}
+
+.sidebar-spark-hidden {
+  opacity: 0;
+}
+
+/* P2 heat coloring */
+.heat-cpu-1 { background-color: alpha(@c-cpu, 0.020); border-radius: 4px; }
+.heat-mem-1 { background-color: alpha(@c-mem, 0.020); border-radius: 4px; }
+.heat-cpu-2 { background-color: alpha(@c-cpu, 0.040); border-radius: 4px; }
+.heat-mem-2 { background-color: alpha(@c-mem, 0.040); border-radius: 4px; }
+.heat-cpu-3 { background-color: alpha(@c-cpu, 0.060); border-radius: 4px; }
+.heat-mem-3 { background-color: alpha(@c-mem, 0.060); border-radius: 4px; }
+.heat-cpu-4 { background-color: alpha(@c-cpu, 0.080); border-radius: 4px; }
+.heat-mem-4 { background-color: alpha(@c-mem, 0.080); border-radius: 4px; }
+.heat-cpu-5 { background-color: alpha(@c-cpu, 0.100); border-radius: 4px; }
+.heat-mem-5 { background-color: alpha(@c-mem, 0.100); border-radius: 4px; }
+.heat-cpu-6 { background-color: alpha(@c-cpu, 0.120); border-radius: 4px; }
+.heat-mem-6 { background-color: alpha(@c-mem, 0.120); border-radius: 4px; }
+.heat-cpu-7 { background-color: alpha(@c-cpu, 0.140); border-radius: 4px; }
+.heat-mem-7 { background-color: alpha(@c-mem, 0.140); border-radius: 4px; }
+
+.empty-state {
+  padding: 24px;
+}
+.empty-title {
+  color: @c-text;
+  font-size: 15px;
+  font-weight: 500;
+}
+.empty-text {
+  color: @c-subtext;
+  font-size: 13px;
+}
+
+/* Switches and checkboxes use the Overlook accent, never libadwaita blue (M1). */
+switch:checked {
+  background-color: @c-accent;
+}
+switch > slider {
+  background-color: @c-subtext;
+}
+switch:checked > slider {
+  background-color: @c-on-accent;
+}
+switch:not(:checked) {
+  background-color: @c-surface1;
+}
+checkbutton check:checked,
+check:checked {
+  background-color: @c-accent;
+  border-color: @c-accent;
+  color: @c-on-accent;
+}
+checkbutton check {
+  border-color: @c-surface1;
+}
+progressbar progress,
+levelbar block.filled {
+  background-color: @c-accent;
+}
+
+popover.menu modelbutton {
+  min-height: 32px;
+  min-width: 200px;
+  padding: 0 12px;
+  font-size: 13px;
+  color: @c-text;
+}
+popover.menu modelbutton accelerator,
+popover.menu modelbutton .accelerator {
+  color: @c-muted;
+  font-size: 12px;
+}
+
+columnview.startup-view > listview > row {
+  min-height: 36px;
+}
+columnview.startup-view label.mono {
+  font-family: "JetBrains Mono", "Noto Sans Mono", monospace;
+  font-size: 12px;
+}
+label.startup-disabled {
+  color: @c-subtext;
+}
+switch {
+  min-width: 40px;
+  min-height: 22px;
+}
+.column-chooser {
+  padding: 8px;
+}
+.column-chooser-row {
+  min-height: 32px;
+}
+.drag-handle {
+  color: @c-muted;
+  padding: 0 4px;
+}
+.drag-handle:hover {
+  color: @c-subtext;
+}
+
+.demo-badge {
+  color: @c-subtext;
+  font-size: 11px;
+  border: 1px solid @c-border;
+  border-radius: 4px;
+  padding: 1px 6px;
+  margin-right: 4px;
+}
+.dialog-footer {
+  padding: 8px 16px;
+  border-top: 1px solid @c-border;
+  background-color: @c-mantle;
 }

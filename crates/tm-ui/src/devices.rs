@@ -24,6 +24,7 @@ pub struct ViewOpts {
     pub window: GraphWindow,
     pub interval: UpdateInterval,
     pub units: UnitPrefs,
+    pub sparklines: bool,
 }
 
 impl Default for ViewOpts {
@@ -33,6 +34,7 @@ impl Default for ViewOpts {
             window: GraphWindow::Min1,
             interval: UpdateInterval::Sec1,
             units: UnitPrefs::default(),
+            sparklines: true,
         }
     }
 }
@@ -74,6 +76,10 @@ pub struct Fact {
 pub struct EngineRow {
     pub label: String,
     pub pct: f32,
+    /// Engine history in the selected window (same time base as the main graph).
+    pub values: Vec<Option<f64>>,
+    pub capacity: usize,
+    pub color: Rgb,
 }
 
 #[derive(Clone)]
@@ -265,6 +271,11 @@ pub fn record_sample(h: &mut HistoryStore, s: &HistorySample) {
         };
         h.push_at(&g.id, "vram", ts, vram);
         h.push_at(&g.id, "vram_used", ts, g.vram_used_bytes.map(|u| u as f64));
+        if let Some(list) = &g.engines {
+            for (i, e) in list.iter().enumerate() {
+                h.push_at(&g.id, &format!("engine{i}"), ts, opt_f32(Some(e.util_pct)));
+            }
+        }
     }
     for fan in &s.fans {
         h.push_at(&fan.id, "rpm", ts, fan.rpm.map(f64::from));
@@ -460,7 +471,7 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 format::bytes_with(s.mem.swap_total_bytes, opts.units.mem)
             )
         } else {
-            NA.to_owned()
+            "Not configured".to_owned()
         };
         return Some(Detail {
             kind: DeviceKind::Mem,
@@ -661,9 +672,13 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
             .as_ref()
             .map(|list| {
                 list.iter()
-                    .map(|e| EngineRow {
+                    .enumerate()
+                    .map(|(i, e)| EngineRow {
                         label: engine_class_label(&e.class),
                         pct: e.util_pct,
+                        values: win_of(&format!("engine{i}")),
+                        capacity: slots,
+                        color: accent,
                     })
                     .collect()
             })
@@ -706,19 +721,38 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
             core_capacity: slots,
             core_color: pal.cpu_rgb,
             engines,
-            facts: vec![
-                fact("Utilization", util),
-                fact("VRAM", vram),
-                fact("Clock", format::freq(g.clock_mhz)),
-                fact("Memory clock", format::freq(g.mem_clock_mhz)),
-                fact("Shared memory", shared),
-                fact("Fan", gpu_fan),
-                fact("Power", format::power(g.power_w)),
-                fact("Temperature", format::temp(g.temp_c)),
-                fact("Video encode", format::opt_percent_detail(g.enc_pct)),
-                fact("Video decode", format::opt_percent_detail(g.dec_pct)),
-                fact("Driver", driver),
-            ],
+            facts: {
+                let mut f = vec![
+                    fact("Utilization", util),
+                    fact("VRAM", vram),
+                    fact("Clock", format::freq(g.clock_mhz)),
+                    fact("Memory clock", format::freq(g.mem_clock_mhz)),
+                    fact("Shared memory", shared),
+                    fact("Fan", gpu_fan),
+                    fact("Power", format::power(g.power_w)),
+                    fact("Temperature", format::temp(g.temp_c)),
+                    fact("Video encode", format::opt_percent_detail(g.enc_pct)),
+                    fact("Video decode", format::opt_percent_detail(g.dec_pct)),
+                    fact("Driver", driver),
+                ];
+                // Optional values the driver never reports are hidden instead of "N/A" (A10).
+                if g.enc_pct.is_none() {
+                    f.retain(|x| x.label != "Video encode");
+                }
+                if g.dec_pct.is_none() {
+                    f.retain(|x| x.label != "Video decode");
+                }
+                if g.mem_clock_mhz.is_none() {
+                    f.retain(|x| x.label != "Memory clock");
+                }
+                if g.gtt_used_bytes.is_none() && g.gtt_total_bytes.is_none() {
+                    f.retain(|x| x.label != "Shared memory");
+                }
+                if g.fan_rpm.is_none() && g.fan_pct.is_none() {
+                    f.retain(|x| x.label != "Fan");
+                }
+                f
+            },
         });
     }
     if let Some(fan) = s.fans.iter().find(|f| f.id == id) {
@@ -772,7 +806,7 @@ mod tests {
         let det = detail(&s, &h, "mem", opts).unwrap();
         assert_eq!(det.headline, "N/A");
         let swap_fact = det.facts.iter().find(|f| f.label == "Swap").unwrap();
-        assert_eq!(swap_fact.value, "N/A");
+        assert_eq!(swap_fact.value, "Not configured");
     }
 
     #[test]
