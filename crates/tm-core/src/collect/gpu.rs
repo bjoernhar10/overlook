@@ -177,7 +177,16 @@ impl GpuCollector {
                 gtt_total_bytes: None,
                 fan_rpm: None,
                 fan_pct: None,
+                suspended: false,
             };
+
+            // Never wake a runtime-suspended dGPU: skip all sysfs, hwmon,
+            // idle-residency, DRM ioctl, and NVML reads when runtime_status != "active".
+            if is_runtime_suspended(&self.root, &dev, &pci) {
+                g.suspended = true;
+                out.push(g);
+                continue;
+            }
 
             match vendor {
                 GpuVendor::Amd => self.read_amd(&dev, &mut g, now),
@@ -229,6 +238,7 @@ impl GpuCollector {
         out
     }
 
+    // Note: never read `pcie_bw` on amdgpu — the kernel blocks for ~1 s per read.
     fn read_amd(&mut self, dev: &Path, g: &mut GpuStats, now: Instant) {
         g.util_pct = read_u64(dev.join("gpu_busy_percent")).map(|v| (v as f32).clamp(0.0, 100.0));
         g.vram_used_bytes = read_u64(dev.join("mem_info_vram_used"));
@@ -430,6 +440,19 @@ fn read_hwmon_fan(h: &Path, g: &mut GpuStats) {
         g.fan_pct =
             read_u64(h.join("pwm1")).map(|p| ((p as f32) / 255.0 * 100.0).clamp(0.0, 100.0));
     }
+}
+
+/// Returns `true` if the PCI device has a `power/runtime_status` file whose
+/// value is anything other than `"active"` (e.g. `"suspended"`, `"suspending"`).
+fn is_runtime_suspended(root: &SysRoot, dev: &Path, pci: &str) -> bool {
+    let pci_status = root
+        .sys
+        .join("bus/pci/devices")
+        .join(pci)
+        .join("power/runtime_status");
+    let status =
+        read_trimmed(&pci_status).or_else(|| read_trimmed(dev.join("power/runtime_status")));
+    status.is_some_and(|s| s != "active")
 }
 
 fn fs_pci_address(dev: &Path) -> Option<String> {

@@ -1,11 +1,13 @@
-//! Zuordnung von app_id zu Name und Icon aus .desktop-Dateien.
+//! Mapping from `app_id` to application name and icon via XDG `.desktop` files.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-/// Name und Icon einer Anwendung.
+const MAX_CACHE_ENTRIES: usize = 1024;
+
+/// Display name and icon name of an application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppMeta {
     pub app_id: String,
@@ -18,9 +20,8 @@ fn cache() -> &'static Mutex<HashMap<String, Option<AppMeta>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Sucht die .desktop-Datei zu einer app_id in den XDG-Datenverzeichnissen
-/// (Benutzerverzeichnis, XDG_DATA_DIRS, Flatpak-Exports) und liefert Name und
-/// Icon. Ergebnisse werden zwischengespeichert.
+/// Searches XDG, Flatpak, and Snap application directories for a `.desktop`
+/// file matching `app_id`. Results are cached in a bounded map.
 pub fn resolve(app_id: &str) -> Option<AppMeta> {
     if app_id.is_empty() || app_id.contains('/') {
         return None;
@@ -32,12 +33,15 @@ pub fn resolve(app_id: &str) -> Option<AppMeta> {
     }
     let found = lookup(app_id, &application_dirs());
     if let Ok(mut c) = cache().lock() {
+        if c.len() >= MAX_CACHE_ENTRIES {
+            c.clear();
+        }
         c.insert(app_id.to_string(), found.clone());
     }
     found
 }
 
-/// Leert den Cache, z. B. nach Installation einer Anwendung.
+/// Clears the resolution cache, e.g. after installing an application.
 pub fn clear_cache() {
     if let Ok(mut c) = cache().lock() {
         c.clear();
@@ -63,17 +67,23 @@ fn application_dirs() -> Vec<PathBuf> {
         dirs.push(PathBuf::from(d).join("applications"));
     }
     dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    dirs.push(PathBuf::from("/var/lib/snapd/desktop/applications"));
     dirs
 }
 
 fn lookup(app_id: &str, dirs: &[PathBuf]) -> Option<AppMeta> {
-    let candidates = [
-        format!("{app_id}.desktop"),
-        format!(
-            "{}.desktop",
-            app_id.strip_suffix(".desktop").unwrap_or(app_id)
-        ),
-    ];
+    let base = app_id.split('@').next().unwrap_or(app_id);
+    let stripped = base.strip_suffix(".desktop").unwrap_or(base);
+    let lower = stripped.to_ascii_lowercase();
+    let mut candidates = vec![format!("{stripped}.desktop")];
+    if lower != stripped {
+        candidates.push(format!("{lower}.desktop"));
+    }
+    // Snap: snap.<name>.<app> -> <name>_<app>.desktop
+    if let Some(rest) = stripped.strip_prefix("snap.") {
+        candidates.push(format!("{}.desktop", rest.replace('.', "_")));
+    }
+
     for dir in dirs {
         for file in &candidates {
             let path = dir.join(file);
@@ -83,20 +93,11 @@ fn lookup(app_id: &str, dirs: &[PathBuf]) -> Option<AppMeta> {
                 }
             }
         }
-        // Snap: snap.<name>.<app> -> <name>_<app>.desktop
-        if let Some(rest) = app_id.strip_prefix("snap.") {
-            let file = format!("{}.desktop", rest.replace('.', "_"));
-            if let Ok(text) = fs::read_to_string(dir.join(file)) {
-                if let Some(meta) = parse_desktop(app_id, &text) {
-                    return Some(meta);
-                }
-            }
-        }
     }
     None
 }
 
-/// Liest Name und Icon aus der Gruppe [Desktop Entry].
+/// Reads `Name` and `Icon` from the `[Desktop Entry]` group.
 pub(crate) fn parse_desktop(app_id: &str, text: &str) -> Option<AppMeta> {
     let mut in_entry = false;
     let mut name = None;
@@ -123,4 +124,45 @@ pub(crate) fn parse_desktop(app_id: &str, text: &str) -> Option<AppMeta> {
         name: name?,
         icon: icon.filter(|i| !i.is_empty()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_resolves_flatpak_snap_and_template_ids() {
+        let dir = std::env::temp_dir().join(format!("overlook-apps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("org.mozilla.firefox.desktop"),
+            "[Desktop Entry]\nName=Firefox\nIcon=firefox\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("code_code.desktop"),
+            "[Desktop Entry]\nName=Visual Studio Code\nIcon=code\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("konsole.desktop"),
+            "[Desktop Entry]\nName=Konsole\nIcon=utilities-terminal\n",
+        )
+        .unwrap();
+
+        let dirs = vec![dir.clone()];
+        let fp = lookup("org.mozilla.firefox", &dirs).unwrap();
+        assert_eq!(fp.name, "Firefox");
+        assert_eq!(fp.icon.as_deref(), Some("firefox"));
+
+        let snap = lookup("snap.code.code", &dirs).unwrap();
+        assert_eq!(snap.name, "Visual Studio Code");
+
+        let tmpl = lookup("Konsole@1234", &dirs).unwrap();
+        assert_eq!(tmpl.name, "Konsole");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

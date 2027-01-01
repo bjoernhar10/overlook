@@ -615,6 +615,23 @@ mod tests {
     }
 
     #[test]
+    fn client_dedup_key_includes_drm_pdev() {
+        let a = "drm-driver:\txe\ndrm-client-id:\t5\ndrm-pdev:\t0000:00:02.0\ndrm-resident-vram0:\t1024 KiB\n";
+        let b = "drm-driver:\txe\ndrm-client-id:\t5\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram0:\t2048 KiB\n";
+        let (ka, _) = parse_fdinfo(a).unwrap();
+        let (kb, _) = parse_fdinfo(b).unwrap();
+        assert_ne!(
+            ka, kb,
+            "same drm-client-id on different drm-pdev must not collide"
+        );
+        let (ka2, _) = parse_fdinfo(a).unwrap();
+        assert_eq!(
+            ka, ka2,
+            "identical (driver, pdev, client_id) must deduplicate"
+        );
+    }
+
+    #[test]
     fn helper_output_is_parsed() {
         let text = "pid 42\nio 1234\nfd\ndrm-driver:\txe\ndrm-client-id:\t3\ndrm-pdev:\t0000:03:00.0\ndrm-cycles-ccs:\t5\ndrm-total-cycles-ccs:\t10\nendfd\npid 43\n";
         let (c, io) = parse_helper_output(text);
