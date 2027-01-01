@@ -83,7 +83,7 @@ impl DiskCollector {
         let text = match fs::read_to_string(self.root.proc.join("diskstats")) {
             Ok(t) => t,
             Err(e) => {
-                debug_log(&format!("disk: /proc/diskstats nicht lesbar: {e}"));
+                debug_log(&format!("disk: /proc/diskstats not readable: {e}"));
                 String::new()
             }
         };
@@ -103,14 +103,14 @@ impl DiskCollector {
                         let wr = c.write_sectors.saturating_sub(p.write_sectors) * SECTOR;
                         let busy = c.io_ticks_ms.saturating_sub(p.io_ticks_ms) as f64;
                         (
-                            (rd as f64 / dt).round() as u64,
-                            (wr as f64 / dt).round() as u64,
-                            pct(busy, dt * 1000.0),
+                            Some((rd as f64 / dt).round() as u64),
+                            Some((wr as f64 / dt).round() as u64),
+                            Some(pct(busy, dt * 1000.0)),
                         )
                     }
-                    None => (0, 0, 0.0),
+                    None => (None, None, None),
                 },
-                None => (0, 0, 0.0),
+                None => (None, None, None),
             };
             let dir = block.join(name);
             out.push(DiskStats {

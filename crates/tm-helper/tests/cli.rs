@@ -34,3 +34,40 @@ fn refuses_kthreadd() {
     assert_eq!(code(&["kill", "2", "TERM"]), Some(4));
     assert_eq!(code(&["kill", "2", "KILL"]), Some(4));
 }
+
+#[test]
+fn read_procs_rejects_extra_arguments() {
+    assert_eq!(code(&["read-procs", "/etc/passwd"]), Some(1));
+    assert_eq!(code(&["read-procs", "--pid", "1"]), Some(1));
+}
+
+#[test]
+fn read_procs_prints_snapshots_until_stdin_closes() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tm-helper"))
+        .arg("read-procs")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"s\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().filter(|l| *l == "END").count(), 2);
+    let me = std::process::id();
+    assert!(text.lines().any(|l| l == format!("pid {me}")));
+    // Only known record types are printed.
+    assert!(text.lines().all(|l| {
+        l == "END"
+            || l == "fd"
+            || l == "endfd"
+            || l.starts_with("pid ")
+            || l.starts_with("io ")
+            || l.starts_with("drm-")
+    }));
+}

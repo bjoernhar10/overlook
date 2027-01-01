@@ -3,19 +3,19 @@ use std::time::Duration;
 
 use tm_core::{mock_snapshot, procs, services, ActionError, Sampler, ServiceScope};
 
-const USAGE: &str = "Verwendung:
-  tm-cli                       Echte Messwerte als JSON ausgeben (zwei Messungen im Abstand von 1 s)
-  tm-cli --mock                Einen Beispiel-Snapshot als JSON ausgeben
-  tm-cli --procs               Die 30 Prozesse mit der höchsten CPU-Last als JSON ausgeben
-  tm-cli --term <pid>          Prozess mit SIGTERM beenden
-  tm-cli --kill <pid>          Prozess mit SIGKILL beenden
-  tm-cli --services system     Systemdienste von systemd ausgeben
-  tm-cli --services user       Benutzerdienste von systemd ausgeben
-  tm-cli --services system --mock   Beispieldienste ausgeben (auch --mock --services ...)
-  tm-cli --start <unit> [--user]    Dienst starten (ohne --user: Systembereich)
-  tm-cli --stop <unit> [--user]     Dienst stoppen
-  tm-cli --restart <unit> [--user]  Dienst neu starten
-  tm-cli --help                Diese Hilfe ausgeben";
+const USAGE: &str = "Usage:
+  tm-cli                       Print real measurements as JSON (two samples 1 s apart)
+  tm-cli --mock                Print a sample snapshot as JSON
+  tm-cli --procs               Print the 30 processes with the highest CPU load as JSON
+  tm-cli --term <pid>          End a process with SIGTERM
+  tm-cli --kill <pid>          End a process with SIGKILL
+  tm-cli --services system     Print systemd system services
+  tm-cli --services user       Print systemd user services
+  tm-cli --services system --mock   Print sample services (also --mock --services ...)
+  tm-cli --start <unit> [--user]    Start a service (without --user: system scope)
+  tm-cli --stop <unit> [--user]     Stop a service
+  tm-cli --restart <unit> [--user]  Restart a service
+  tm-cli --help                Print this help";
 
 enum ServiceAction {
     Start,
@@ -42,7 +42,7 @@ enum Output {
 }
 
 fn parse_pid(s: &str) -> Result<i32, String> {
-    s.parse::<i32>().map_err(|_| format!("Ungültige PID '{s}'"))
+    s.parse::<i32>().map_err(|_| format!("Invalid PID '{s}'"))
 }
 
 fn parse_scope(s: &str) -> Result<ServiceScope, String> {
@@ -50,7 +50,7 @@ fn parse_scope(s: &str) -> Result<ServiceScope, String> {
         "system" => Ok(ServiceScope::System),
         "user" => Ok(ServiceScope::User),
         other => Err(format!(
-            "Unbekannter Bereich '{other}', erwartet 'system' oder 'user'"
+            "Unknown scope '{other}', expected 'system' or 'user'"
         )),
     }
 }
@@ -78,7 +78,7 @@ fn parse(args: &[String]) -> Result<Output, String> {
             "--user" => user = true,
             "--services" => {
                 i += 1;
-                let value = args.get(i).ok_or("--services braucht system oder user")?;
+                let value = args.get(i).ok_or("--services needs system or user")?;
                 scope = Some(parse_scope(value)?);
             }
             arg if arg.starts_with("--services=") => {
@@ -86,7 +86,7 @@ fn parse(args: &[String]) -> Result<Output, String> {
             }
             flag @ ("--start" | "--stop" | "--restart") => {
                 if action.is_some() {
-                    return Err("Nur eine Dienstaktion gleichzeitig".into());
+                    return Err("Only one service action at a time".into());
                 }
                 i += 1;
                 let name = args
@@ -99,22 +99,22 @@ fn parse(args: &[String]) -> Result<Output, String> {
                 };
                 action = Some((kind, (*name).to_string()));
             }
-            other => return Err(format!("Ungültige Argumente: {other}")),
+            other => return Err(format!("Invalid arguments: {other}")),
         }
         i += 1;
     }
 
     match (scope, action) {
-        (Some(_), Some(_)) => Err("--services und Dienstaktionen schließen sich aus".into()),
+        (Some(_), Some(_)) => Err("--services and service actions are mutually exclusive".into()),
         (Some(scope), None) => {
             if user {
-                return Err("--user gilt nur für --start, --stop und --restart".into());
+                return Err("--user only applies to --start, --stop and --restart".into());
             }
             Ok(Output::Services { scope, mock })
         }
         (None, Some((action, name))) => {
             if mock {
-                return Err("--mock gilt nicht für Dienstaktionen".into());
+                return Err("--mock does not apply to service actions".into());
             }
             Ok(Output::ServiceAction {
                 action,
@@ -126,7 +126,7 @@ fn parse(args: &[String]) -> Result<Output, String> {
                 },
             })
         }
-        (None, None) => Err(format!("Ungültige Argumente: {}", args.join(" "))),
+        (None, None) => Err(format!("Invalid arguments: {}", args.join(" "))),
     }
 }
 
@@ -134,9 +134,9 @@ fn live_snapshot() -> Result<tm_core::Snapshot, String> {
     let rx = Sampler::spawn(Duration::from_secs(1));
     let timeout = Duration::from_secs(10);
     rx.recv_timeout(timeout)
-        .map_err(|e| format!("Keine Messwerte erhalten: {e}"))?;
+        .map_err(|e| format!("No measurements received: {e}"))?;
     rx.recv_timeout(timeout)
-        .map_err(|e| format!("Keine Messwerte erhalten: {e}"))
+        .map_err(|e| format!("No measurements received: {e}"))
 }
 
 fn action_error(e: ActionError) -> (u8, String) {
@@ -171,11 +171,11 @@ fn run() -> Result<String, (u8, String)> {
         }
         Output::Term(pid) => {
             procs::terminate(pid).map_err(action_error)?;
-            return Ok(format!("SIGTERM an PID {pid} gesendet"));
+            return Ok(format!("Sent SIGTERM to PID {pid}"));
         }
         Output::Kill(pid) => {
             procs::kill(pid).map_err(action_error)?;
-            return Ok(format!("SIGKILL an PID {pid} gesendet"));
+            return Ok(format!("Sent SIGKILL to PID {pid}"));
         }
         Output::Services { scope, mock } => {
             let list = if mock {
@@ -192,14 +192,14 @@ fn run() -> Result<String, (u8, String)> {
             scope,
         } => {
             let (verb, result) = match action {
-                ServiceAction::Start => ("gestartet", services::start(scope, &name)),
-                ServiceAction::Stop => ("gestoppt", services::stop(scope, &name)),
-                ServiceAction::Restart => ("neu gestartet", services::restart(scope, &name)),
+                ServiceAction::Start => ("started", services::start(scope, &name)),
+                ServiceAction::Stop => ("stopped", services::stop(scope, &name)),
+                ServiceAction::Restart => ("restarted", services::restart(scope, &name)),
             };
             result.map_err(action_error)?;
             let area = match scope {
-                ServiceScope::System => "System",
-                ServiceScope::User => "Benutzer",
+                ServiceScope::System => "system",
+                ServiceScope::User => "user",
             };
             return Ok(format!("{name} ({area}) {verb}"));
         }

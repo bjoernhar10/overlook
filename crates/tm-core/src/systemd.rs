@@ -90,7 +90,9 @@ pub(crate) fn map_dbus_error(name: &str, message: &str) -> ActionError {
         || name == "org.freedesktop.DBus.Error.NameHasNoOwner"
         || name == "org.freedesktop.DBus.Error.NoServer"
     {
-        return ActionError::Other(format!("systemd über D-Bus nicht erreichbar ({name})"));
+        return ActionError::BusUnavailable(format!(
+            "systemd cannot be reached over D-Bus ({name})"
+        ));
     }
     if message.is_empty() {
         ActionError::Other(name.to_string())
@@ -111,17 +113,17 @@ fn map_zbus_error(err: zbus::Error) -> ActionError {
             | zbus::fdo::Error::NameHasNoOwner(_)
             | zbus::fdo::Error::SpawnChildExited(_)
             | zbus::fdo::Error::SpawnFailed(_) => {
-                ActionError::Other(format!("systemd über D-Bus nicht erreichbar: {err}"))
+                ActionError::BusUnavailable(format!("systemd cannot be reached over D-Bus: {err}"))
             }
             other => map_dbus_error("", &other.to_string()),
         },
         zbus::Error::Connection(_, _) | zbus::Error::InputOutput(_) | zbus::Error::Address(_) => {
-            ActionError::Other(format!("D-Bus nicht erreichbar: {err}"))
+            ActionError::BusUnavailable(format!("cannot connect: {err}"))
         }
         zbus::Error::Failure(msg)
             if msg.contains("exited with status") || msg.contains("activat") =>
         {
-            ActionError::Other(format!("systemd über D-Bus nicht erreichbar: {msg}"))
+            ActionError::BusUnavailable(format!("systemd cannot be reached over D-Bus: {msg}"))
         }
         other => ActionError::Other(other.to_string()),
     }
@@ -152,8 +154,8 @@ async fn connect(scope: ServiceScope) -> Result<Connection, ActionError> {
     match with_timeout(fut, CONNECT_TIMEOUT).await {
         Some(Ok(c)) => Ok(c),
         Some(Err(e)) => Err(map_zbus_error(e)),
-        None => Err(ActionError::Other(
-            "Zeitüberschreitung beim Verbinden mit D-Bus".into(),
+        None => Err(ActionError::BusUnavailable(
+            "timed out while connecting".into(),
         )),
     }
 }
@@ -345,7 +347,7 @@ fn map_job_result(result: &str) -> Result<(), ActionError> {
             result: result.to_string(),
         }),
         other => Err(ActionError::Other(format!(
-            "Unbekanntes Ergebnis des systemd-Jobs: {other}"
+            "Unknown result of the systemd job: {other}"
         ))),
     }
 }
@@ -367,7 +369,7 @@ async fn wait_for_job(
             let next = std::future::poll_fn(|cx| Pin::new(&mut *signals).poll_next(cx)).await;
             let Some(msg) = next else {
                 return Err(ActionError::Other(
-                    "Verbindung zu systemd während des Wartens auf den Job beendet".into(),
+                    "Connection to systemd closed while waiting for the job".into(),
                 ));
             };
             let (_id, path, _unit, result): (u32, OwnedObjectPath, String, String) =
@@ -407,7 +409,7 @@ async fn unit_action_on(
         Some(Err(e)) => return Err(map_zbus_error(e)),
         None => {
             return Err(ActionError::Other(
-                "Zeitüberschreitung beim Abonnieren der systemd-Signale".into(),
+                "Timed out while subscribing to systemd signals".into(),
             ))
         }
     };
@@ -421,17 +423,9 @@ async fn unit_action_on(
     );
     let job = match with_timeout(call, CALL_TIMEOUT).await {
         Some(Ok(Some(job))) => job,
-        Some(Ok(None)) => {
-            return Err(ActionError::Other(
-                "systemd hat keinen Job zurückgegeben".into(),
-            ))
-        }
+        Some(Ok(None)) => return Err(ActionError::Other("systemd did not return a job".into())),
         Some(Err(e)) => return Err(map_zbus_error(e)),
-        None => {
-            return Err(ActionError::Other(
-                "Zeitüberschreitung bei systemd-Aufruf".into(),
-            ))
-        }
+        None => return Err(ActionError::Other("Timed out during systemd call".into())),
     };
     wait_for_job(&mut signals, &job, timeout).await
 }
@@ -461,19 +455,13 @@ async fn unit_files_action(
     match with_timeout(call, CALL_TIMEOUT).await {
         Some(Ok(())) => {}
         Some(Err(e)) => return Err(map_zbus_error(e)),
-        None => {
-            return Err(ActionError::Other(
-                "Zeitüberschreitung bei systemd-Aufruf".into(),
-            ))
-        }
+        None => return Err(ActionError::Other("Timed out during systemd call".into())),
     }
     let reload = mgr.call_with_flags::<_, _, ()>("Reload", flags, &());
     match with_timeout(reload, CALL_TIMEOUT).await {
         Some(Ok(_)) => Ok(()),
         Some(Err(e)) => Err(map_zbus_error(e)),
-        None => Err(ActionError::Other(
-            "Zeitüberschreitung bei systemd-Aufruf".into(),
-        )),
+        None => Err(ActionError::Other("Timed out during systemd call".into())),
     }
 }
 
@@ -704,10 +692,20 @@ mod tests {
             map_dbus_error("org.freedesktop.systemd1.Error.JobFailed", "boom"),
             ActionError::Other(_)
         ));
-        match map_dbus_error("org.freedesktop.DBus.Error.ServiceUnknown", "") {
-            ActionError::Other(msg) => assert!(msg.contains("nicht erreichbar")),
-            other => panic!("{other:?}"),
+        for name in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.NoServer",
+        ] {
+            let err = map_dbus_error(name, "");
+            assert!(matches!(err, ActionError::BusUnavailable(_)), "{err:?}");
+            assert!(err.to_string().contains("D-Bus"), "{err}");
         }
+        assert!(
+            ActionError::BusUnavailable("timed out while connecting".into())
+                .to_string()
+                .contains("D-Bus")
+        );
     }
 
     #[test]
@@ -774,7 +772,8 @@ mod tests {
                 assert!(list.iter().all(|s| s.name.ends_with(".service")));
             }
             Err(ActionError::Other(msg)) => assert!(!msg.is_empty()),
-            Err(other) => panic!("unerwarteter Fehler: {other:?}"),
+            Err(ActionError::BusUnavailable(msg)) => assert!(!msg.is_empty()),
+            Err(other) => panic!("unexpected error: {other:?}"),
         }
         let _ = list(ServiceScope::User);
     }
@@ -894,7 +893,7 @@ mod tests {
         {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("dbus-daemon nicht vorhanden, Test übersprungen");
+                eprintln!("dbus-daemon not available, skipping test");
                 return;
             }
             Err(e) => panic!("dbus-daemon: {e}"),

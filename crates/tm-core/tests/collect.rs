@@ -52,8 +52,8 @@ fn cpu_static_values_and_deltas() {
     let first = c.sample().cpu;
     assert_eq!(first.id, "cpu");
     assert_eq!(first.model, "AMD Ryzen 7 5700X 8-Core Processor");
-    assert_eq!(first.total_pct, 0.0);
-    assert_eq!(first.per_core_pct, vec![0.0; 4]);
+    assert_eq!(first.total_pct, None);
+    assert_eq!(first.per_core_pct, vec![None; 4]);
     assert_eq!(first.threads, 4);
     assert_eq!(first.cores, 4);
     // Mittel aus 3000, 3100, 3200, 3300 MHz
@@ -72,14 +72,14 @@ fn cpu_static_values_and_deltas() {
     );
     let second = c.sample().cpu;
     assert!(
-        (second.total_pct - 66.6667).abs() < 0.01,
-        "{}",
+        (second.total_pct.unwrap() - 66.6667).abs() < 0.01,
+        "{:?}",
         second.total_pct
     );
     // cpu0: +1200 total, +200 idle -> 83,33 %; cpu1: +400 total, +400 idle -> 0 %
-    assert!((second.per_core_pct[0] - 83.3333).abs() < 0.01);
-    assert_eq!(second.per_core_pct[1], 0.0);
-    assert_eq!(second.per_core_pct[2], 0.0);
+    assert!((second.per_core_pct[0].unwrap() - 83.3333).abs() < 0.01);
+    assert_eq!(second.per_core_pct[1], Some(0.0));
+    assert_eq!(second.per_core_pct[2], Some(0.0));
 
     fs::remove_dir_all(&root).unwrap();
 }
@@ -116,7 +116,7 @@ fn disks_listing_kinds_and_deltas() {
     assert_eq!(names, ["nvme0n1", "sda", "sdb", "vda"]);
     assert!(first
         .iter()
-        .all(|d| d.read_bps == 0 && d.write_bps == 0 && d.busy_pct == 0.0));
+        .all(|d| d.read_bps.is_none() && d.write_bps.is_none() && d.busy_pct.is_none()));
 
     let nvme = &first[0];
     assert_eq!(nvme.id, "disk:nvme0n1");
@@ -142,11 +142,11 @@ fn disks_listing_kinds_and_deltas() {
     );
     let second = c.sample().disks;
     let nvme = second.iter().find(|d| d.name == "nvme0n1").unwrap();
-    assert!(nvme.read_bps > 0);
-    assert!((nvme.read_bps as f64 / nvme.write_bps as f64 - 2.0).abs() < 0.01);
+    assert!(nvme.read_bps.unwrap() > 0);
+    assert!((nvme.read_bps.unwrap() as f64 / nvme.write_bps.unwrap() as f64 - 2.0).abs() < 0.01);
     let sda = second.iter().find(|d| d.name == "sda").unwrap();
-    assert_eq!(sda.read_bps, 0);
-    assert_eq!(sda.busy_pct, 0.0);
+    assert_eq!(sda.read_bps, Some(0));
+    assert_eq!(sda.busy_pct, Some(0.0));
 
     fs::remove_dir_all(&root).unwrap();
 }
@@ -164,7 +164,9 @@ fn network_interfaces_kinds_and_deltas() {
     assert_eq!(kind("wg0"), NetKind::Vpn);
     assert_eq!(kind("wlan0"), NetKind::Wifi);
     assert_eq!(kind("docker0"), NetKind::Other);
-    assert!(first.iter().all(|n| n.rx_bps == 0 && n.tx_bps == 0));
+    assert!(first
+        .iter()
+        .all(|n| n.rx_bps.is_none() && n.tx_bps.is_none()));
     // Kein echtes System: keine Adressen über getifaddrs.
     assert!(first.iter().all(|n| n.ipv4.is_none()));
     assert_eq!(first[1].id, "net:enp4s0");
@@ -174,8 +176,8 @@ fn network_interfaces_kinds_and_deltas() {
     write(&root, "sys/class/net/enp4s0/statistics/tx_bytes", "75000");
     let second = c.sample().nets;
     let en = second.iter().find(|n| n.iface == "enp4s0").unwrap();
-    assert!(en.rx_bps > 0 && en.tx_bps > 0);
-    assert!((en.rx_bps as f64 / en.tx_bps as f64 - 4.0).abs() < 0.05);
+    assert!(en.rx_bps.unwrap() > 0 && en.tx_bps.unwrap() > 0);
+    assert!((en.rx_bps.unwrap() as f64 / en.tx_bps.unwrap() as f64 - 4.0).abs() < 0.05);
 
     fs::remove_dir_all(&root).unwrap();
 }
@@ -264,7 +266,7 @@ fn fans_with_labels_and_duplicate_chips() {
 fn missing_files_yield_empty_or_none() {
     let mut c = Collector::with_root(SysRoot::from_root(fixture("empty")));
     let s = c.sample();
-    assert_eq!(s.cpu.total_pct, 0.0);
+    assert_eq!(s.cpu.total_pct, None);
     assert!(s.cpu.per_core_pct.is_empty());
     assert_eq!(s.cpu.freq_mhz, None);
     assert_eq!(s.cpu.temp_c, None);
@@ -292,13 +294,15 @@ fn missing_files_yield_empty_or_none() {
 fn smoke_real_system_does_not_panic() {
     let mut c = Collector::new();
     let first = c.sample();
-    assert_eq!(first.cpu.total_pct, 0.0);
+    assert_eq!(first.cpu.total_pct, None);
     pause();
     let second = c.sample();
-    assert!(second.cpu.total_pct.is_finite());
+    assert!(second.cpu.total_pct.is_some_and(f32::is_finite));
     assert!(second.mem.total_bytes >= second.mem.available_bytes);
     for d in &second.disks {
-        assert!(d.busy_pct.is_finite() && (0.0..=100.0).contains(&d.busy_pct));
+        assert!(d
+            .busy_pct
+            .is_none_or(|b| b.is_finite() && (0.0..=100.0).contains(&b)));
     }
     let _ = second.to_json_pretty().unwrap();
 }

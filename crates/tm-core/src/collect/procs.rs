@@ -81,7 +81,18 @@ fn parse_status(text: &str) -> Status {
     s
 }
 
-/// read_bytes + write_bytes aus /proc/<pid>/io. None, wenn nicht lesbar (EACCES).
+/// Pss from /proc/<pid>/smaps_rollup in kB. None if not readable.
+fn read_pss_kb(dir: &Path) -> Option<u64> {
+    let text = fs::read_to_string(dir.join("smaps_rollup")).ok()?;
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        (k == "Pss")
+            .then(|| v.split_whitespace().next()?.parse::<u64>().ok())
+            .flatten()
+    })
+}
+
+/// read_bytes + write_bytes from /proc/<pid>/io. None if not readable (EACCES).
 fn read_io(dir: &Path) -> Option<u64> {
     let text = fs::read_to_string(dir.join("io")).ok()?;
     let mut sum = 0;
@@ -172,6 +183,7 @@ struct Raw {
     cmdline: String,
     status: Status,
     io: Option<u64>,
+    pss_kb: Option<u64>,
     cgroup: String,
 }
 
@@ -228,6 +240,7 @@ impl ProcCollector {
                 .map(|t| parse_status(&t))
                 .unwrap_or_default();
             let io = read_io(&dir);
+            let pss_kb = read_pss_kb(&dir);
             let cgroup = fs::read_to_string(dir.join("cgroup")).unwrap_or_default();
             raws.push(Raw {
                 pid,
@@ -235,11 +248,12 @@ impl ProcCollector {
                 cmdline,
                 status,
                 io,
+                pss_kb,
                 cgroup,
             });
         }
         if raws.is_empty() {
-            debug_log("procs: keine Prozesse in proc gefunden");
+            debug_log("procs: no processes found in proc");
         }
 
         // Kernel-Threads: PF_KTHREAD im flags-Feld von stat, kthreadd (PID 2)
@@ -297,7 +311,12 @@ impl ProcCollector {
         }
 
         let pids: Vec<i32> = raws.iter().map(|r| r.pid).collect();
-        let (proc_gpu, gpu_totals) = self.gpu.sample(&self.root, &pids, elapsed);
+        let privileged = super::privread::snapshot();
+        let drm = self
+            .gpu
+            .sample(&self.root, &pids, elapsed, &privileged.clients);
+        let proc_gpu = drm.gpu;
+        let gpu_totals = drm.totals;
 
         let mut next_prev = HashMap::new();
         let mut out = Vec::new();
@@ -311,27 +330,33 @@ impl ProcCollector {
                 Prev {
                     starttime: r.stat.starttime,
                     cpu_ticks: r.stat.cpu_ticks,
-                    io_bytes: r.io,
+                    io_bytes: r.io.or_else(|| privileged.io.get(&r.pid).copied()),
                 },
             );
             if !self.options.include_kernel_threads && kernel.contains(&r.pid) {
                 continue;
             }
+            // Share of the whole CPU: 100 % = all logical threads busy.
             let cpu_pct = match prev {
                 Some(p) if total_delta > 0 => {
                     let d = r.stat.cpu_ticks.saturating_sub(p.cpu_ticks);
-                    ((d as f64 / total_delta as f64) * 100.0).clamp(0.0, 100.0) as f32
+                    Some(((d as f64 / total_delta as f64) * 100.0).clamp(0.0, 100.0) as f32)
                 }
-                _ => 0.0,
+                _ => None,
             };
-            let disk_bps = match (prev, r.io) {
+            // io of other users is only readable through the privileged helper.
+            let io_now = r.io.or_else(|| privileged.io.get(&r.pid).copied());
+            let disk_bps = match (prev, io_now) {
                 (Some(p), Some(io)) if elapsed > 0.0 => p
                     .io_bytes
-                    .map(|b| (io.saturating_sub(b) as f64 / elapsed).round() as u64)
-                    .unwrap_or(0),
-                _ => 0,
+                    .map(|b| (io.saturating_sub(b) as f64 / elapsed).round() as u64),
+                _ => None,
             };
-            let mem_kb = r.status.vm_rss_kb.unwrap_or(r.status.rss_parts_kb);
+            // Prefer PSS (shared pages split between sharers), fall back to RSS.
+            let mem_kb = r
+                .pss_kb
+                .or(r.status.vm_rss_kb)
+                .unwrap_or(r.status.rss_parts_kb);
             let user = r.status.uid.map(|uid| {
                 self.users
                     .as_ref()

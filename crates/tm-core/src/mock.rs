@@ -8,7 +8,7 @@ const GIB: u64 = 1024 * MIB;
 
 /// Baut einen festen Beispiel-Snapshot für einen Beispiel-PC (Ryzen 7 5700X, 32 GB, Arc B580).
 pub fn mock_snapshot() -> Snapshot {
-    let per_core_pct = vec![
+    let per_core_pct: Vec<f32> = vec![
         18.0, 12.5, 24.0, 8.0, 31.5, 6.5, 14.0, 9.0, 22.0, 11.0, 7.5, 16.0, 5.0, 13.5, 20.0, 10.0,
     ];
     let total_pct = per_core_pct.iter().sum::<f32>() / per_core_pct.len() as f32;
@@ -18,8 +18,8 @@ pub fn mock_snapshot() -> Snapshot {
         cpu: CpuStats {
             id: "cpu".into(),
             model: "AMD Ryzen 7 5700X 8-Core Processor".into(),
-            total_pct,
-            per_core_pct,
+            total_pct: Some(total_pct),
+            per_core_pct: per_core_pct.into_iter().map(Some).collect(),
             freq_mhz: Some(4250),
             temp_c: Some(52.5),
             cores: 8,
@@ -67,16 +67,16 @@ pub fn mock_snapshot() -> Snapshot {
                 id: "net:enp4s0".into(),
                 iface: "enp4s0".into(),
                 kind: NetKind::Wired,
-                rx_bps: 2 * MIB + 180 * KIB,
-                tx_bps: 145 * KIB,
+                rx_bps: Some(2 * MIB + 180 * KIB),
+                tx_bps: Some(145 * KIB),
                 ipv4: Some("192.0.2.10".into()),
             },
             NetStats {
                 id: "net:tailscale0".into(),
                 iface: "tailscale0".into(),
                 kind: NetKind::Tailscale,
-                rx_bps: 36 * KIB,
-                tx_bps: 18 * KIB,
+                rx_bps: Some(36 * KIB),
+                tx_bps: Some(18 * KIB),
                 ipv4: Some("198.51.100.7".into()),
             },
         ],
@@ -93,10 +93,11 @@ pub fn mock_snapshot() -> Snapshot {
             temp_c: Some(59.0),
             enc_pct: None,
             dec_pct: None,
+            engines: None,
         }],
         fans: vec![FanStats {
             id: "fan:hwmon2/fan1".into(),
-            label: "GPU-Lüfter".into(),
+            label: "GPU Fan".into(),
             rpm: Some(0),
         }],
         processes: mock_processes(),
@@ -105,9 +106,9 @@ pub fn mock_snapshot() -> Snapshot {
 
 impl DiskStats {
     fn with(mut self, read_bps: u64, write_bps: u64, busy_pct: f32, temp_c: Option<f32>) -> Self {
-        self.read_bps = read_bps;
-        self.write_bps = write_bps;
-        self.busy_pct = busy_pct;
+        self.read_bps = Some(read_bps);
+        self.write_bps = Some(write_bps);
+        self.busy_pct = Some(busy_pct);
         self.temp_c = temp_c;
         self
     }
@@ -119,9 +120,9 @@ fn disk(name: &str, model: &str, kind: DiskKind, capacity: u64) -> DiskStats {
         name: name.into(),
         model: model.into(),
         kind,
-        read_bps: 0,
-        write_bps: 0,
-        busy_pct: 0.0,
+        read_bps: Some(0),
+        write_bps: Some(0),
+        busy_pct: Some(0.0),
         temp_c: None,
         capacity_bytes: Some(capacity),
     }
@@ -146,10 +147,10 @@ fn proc(p: P) -> ProcInfo {
         cmdline: p.cmdline.into(),
         user: Some(p.user.into()),
         app_id: p.app.map(str::to_owned),
-        cpu_pct: p.cpu,
+        cpu_pct: Some(p.cpu),
         mem_bytes: p.mem_mib * MIB,
         swap_bytes: 0,
-        disk_bps: 0,
+        disk_bps: Some(0),
         gpu_pct: None,
         gpu_mem_bytes: None,
     }
@@ -188,7 +189,7 @@ fn mock_processes() -> Vec<ProcInfo> {
             _ => (0, 0, None, None),
         };
         p.swap_bytes = swap * MIB;
-        p.disk_bps = disk * KIB;
+        p.disk_bps = Some(disk * KIB);
         p.gpu_pct = gpu;
         p.gpu_mem_bytes = vram.map(|m| m * MIB);
     }

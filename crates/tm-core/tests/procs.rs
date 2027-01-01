@@ -83,7 +83,7 @@ fn processes_from_fixture() {
     assert!(first
         .processes
         .iter()
-        .all(|p| p.cpu_pct == 0.0 && p.disk_bps == 0));
+        .all(|p| p.cpu_pct.is_none() && p.disk_bps.is_none()));
 
     let get = |pid: i32| {
         first
@@ -156,13 +156,14 @@ fn processes_from_fixture() {
 
     let second = c.sample();
     let host = second.processes.iter().find(|p| p.pid == 1000).unwrap();
-    assert!((host.cpu_pct - 10.0).abs() < 0.01, "{}", host.cpu_pct);
-    assert!(host.disk_bps > 0);
+    let cpu = host.cpu_pct.expect("cpu after second tick");
+    assert!((cpu - 10.0).abs() < 0.01, "{cpu}");
+    assert!(host.disk_bps.is_some_and(|d| d > 0));
     let gpu = host.gpu_pct.expect("GPU-Auslastung nach zweitem Tick");
     assert!(gpu > 0.0 && gpu <= 100.0, "{gpu}");
     assert!(!second.processes.iter().any(|p| p.pid == 1100));
     let reused = second.processes.iter().find(|p| p.pid == 1200).unwrap();
-    assert_eq!(reused.cpu_pct, 0.0);
+    assert_eq!(reused.cpu_pct, None);
 
     // xe ohne sysfs-Auslastung: Fallback aus fdinfo.
     let gpu = &second.gpus[0];

@@ -9,7 +9,7 @@ pub fn read(root: &SysRoot) -> MemStats {
     let text = match fs::read_to_string(root.proc.join("meminfo")) {
         Ok(t) => t,
         Err(e) => {
-            debug_log(&format!("mem: /proc/meminfo nicht lesbar: {e}"));
+            debug_log(&format!("mem: /proc/meminfo not readable: {e}"));
             String::new()
         }
     };

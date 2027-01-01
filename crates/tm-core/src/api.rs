@@ -71,7 +71,7 @@ impl Sampler {
                     }
                 }
             })
-            .expect("Sampler-Thread konnte nicht gestartet werden");
+            .expect("could not start the sampler thread");
         rx
     }
 }
@@ -87,10 +87,11 @@ fn rate(base: u64, w: f32) -> u64 {
 
 fn vary(s: &mut Snapshot, tick: u64) {
     for (i, core) in s.cpu.per_core_pct.iter_mut().enumerate() {
-        *core = (*core + 6.0 * wave(tick, i)).clamp(0.0, 100.0);
+        *core = core.map(|c| (c + 6.0 * wave(tick, i)).clamp(0.0, 100.0));
     }
     if !s.cpu.per_core_pct.is_empty() {
-        s.cpu.total_pct = s.cpu.per_core_pct.iter().sum::<f32>() / s.cpu.per_core_pct.len() as f32;
+        let vals: Vec<f32> = s.cpu.per_core_pct.iter().flatten().copied().collect();
+        s.cpu.total_pct = (!vals.is_empty()).then(|| vals.iter().sum::<f32>() / vals.len() as f32);
     }
     let w = wave(tick, 3);
     s.cpu.freq_mhz = s.cpu.freq_mhz.map(|f| (f as f32 + 150.0 * w) as u32);
@@ -106,13 +107,13 @@ fn vary(s: &mut Snapshot, tick: u64) {
 
     for (i, d) in s.disks.iter_mut().enumerate() {
         let w = wave(tick, i + 1);
-        d.read_bps = rate(d.read_bps, w);
-        d.write_bps = rate(d.write_bps, w);
-        d.busy_pct = (d.busy_pct * (1.0 + 0.3 * w)).clamp(0.0, 100.0);
+        d.read_bps = d.read_bps.map(|v| rate(v, w));
+        d.write_bps = d.write_bps.map(|v| rate(v, w));
+        d.busy_pct = d.busy_pct.map(|b| (b * (1.0 + 0.3 * w)).clamp(0.0, 100.0));
     }
     for (i, n) in s.nets.iter_mut().enumerate() {
-        n.rx_bps = rate(n.rx_bps, wave(tick, i + 2));
-        n.tx_bps = rate(n.tx_bps, wave(tick, i + 4));
+        n.rx_bps = n.rx_bps.map(|v| rate(v, wave(tick, i + 2)));
+        n.tx_bps = n.tx_bps.map(|v| rate(v, wave(tick, i + 4)));
     }
     for g in &mut s.gpus {
         let w = wave(tick, 7);
@@ -123,8 +124,8 @@ fn vary(s: &mut Snapshot, tick: u64) {
     }
     for (i, p) in s.processes.iter_mut().enumerate() {
         let w = wave(tick, i);
-        p.cpu_pct = (p.cpu_pct * (1.0 + 0.3 * w)).clamp(0.0, 100.0);
-        p.disk_bps = rate(p.disk_bps, w);
+        p.cpu_pct = p.cpu_pct.map(|c| (c * (1.0 + 0.3 * w)).clamp(0.0, 100.0));
+        p.disk_bps = p.disk_bps.map(|v| rate(v, w));
     }
 }
 
@@ -242,16 +243,14 @@ pub mod procs {
             .arg(pid.to_string())
             .arg(signal.arg())
             .status()
-            .map_err(|e| {
-                ActionError::Other(format!("pkexec konnte nicht gestartet werden: {e}"))
-            })?;
+            .map_err(|e| ActionError::Other(format!("could not start pkexec: {e}")))?;
         match status.code() {
             Some(0) => Ok(()),
             Some(126) | Some(127) | Some(6) => Err(ActionError::PermissionDenied),
             Some(5) => Err(ActionError::NotFound),
             Some(4) => Err(ActionError::Other("refused".into())),
             Some(code) => Err(ActionError::Other(format!("tm-helper Exitcode {code}"))),
-            None => Err(ActionError::Other("pkexec durch Signal beendet".into())),
+            None => Err(ActionError::Other("pkexec terminated by a signal".into())),
         }
     }
 
@@ -265,6 +264,31 @@ pub mod procs {
     /// ein reguläres Beenden. Siehe [signal_privileged].
     pub fn terminate_privileged(pid: i32) -> Result<(), ActionError> {
         signal_privileged(pid, KillSignal::Term)
+    }
+
+    /// Enables reading `/proc/<pid>/io` and DRM fdinfo of other users' processes
+    /// through `pkexec` and `tm-helper read-procs`.
+    ///
+    /// polkit asks for the administrator password once (action
+    /// `io.github.bjoernhar10.overlook.read-procs`, `auth_admin_keep`). The helper
+    /// stays running as a child process and is asked for a fresh snapshot on every
+    /// sample. Blocks until the dialog is answered, so do not call it on the UI
+    /// thread. Opt-in: without this call, values that cannot be read stay `None`.
+    ///
+    /// Returns [ActionError::PermissionDenied] if authentication fails or is
+    /// cancelled. Calling it again while enabled does nothing and succeeds.
+    pub fn enable_privileged_reads() -> Result<(), ActionError> {
+        crate::collect::privread::enable()
+    }
+
+    /// Stops the privileged helper started by [enable_privileged_reads].
+    pub fn disable_privileged_reads() {
+        crate::collect::privread::disable()
+    }
+
+    /// True if privileged reads are enabled and the helper is running.
+    pub fn privileged_reads_enabled() -> bool {
+        crate::collect::privread::is_enabled()
     }
 }
 

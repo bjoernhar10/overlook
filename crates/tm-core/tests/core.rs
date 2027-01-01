@@ -149,13 +149,16 @@ fn snapshot_json_helpers() {
 fn real_sampler_starts_with_zero_rates() {
     let rx = Sampler::spawn(Duration::from_millis(20));
     let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(first.cpu.total_pct, 0.0);
-    assert!(first.cpu.per_core_pct.iter().all(|v| *v == 0.0));
+    assert_eq!(first.cpu.total_pct, None);
+    assert!(first.cpu.per_core_pct.iter().all(|v| v.is_none()));
     assert!(first
         .disks
         .iter()
-        .all(|d| d.read_bps == 0 && d.write_bps == 0));
-    assert!(first.nets.iter().all(|n| n.rx_bps == 0 && n.tx_bps == 0));
+        .all(|d| d.read_bps.is_none() && d.write_bps.is_none()));
+    assert!(first
+        .nets
+        .iter()
+        .all(|n| n.rx_bps.is_none() && n.tx_bps.is_none()));
     let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(second.ts_ms >= first.ts_ms);
     assert!(!second.processes.is_empty());
