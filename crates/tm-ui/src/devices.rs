@@ -249,6 +249,13 @@ pub fn record_sample(h: &mut HistoryStore, s: &HistorySample) {
         h.push_at(&n.id, "tx", ts, n.tx_bps.map(|v| v as f64));
     }
     for g in &s.gpus {
+        // A runtime-suspended GPU has no telemetry; record gaps, not values.
+        if g.suspended {
+            for m in ["util", "enc", "dec", "vram", "vram_used"] {
+                h.push_at(&g.id, m, ts, None);
+            }
+            continue;
+        }
         h.push_at(&g.id, "util", ts, opt_f32(g.util_pct));
         h.push_at(&g.id, "enc", ts, opt_f32(g.enc_pct));
         h.push_at(&g.id, "dec", ts, opt_f32(g.dec_pct));
@@ -357,7 +364,11 @@ pub fn devices(s: &Snapshot, h: &HistoryStore, opts: ViewOpts) -> Vec<Device> {
             title: "GPU".into(),
             subtitle: g.name.clone(),
             help: None,
-            value: format::opt_percent_whole(g.util_pct),
+            value: if g.suspended {
+                "Suspended".into()
+            } else {
+                format::opt_percent_whole(g.util_pct)
+            },
             spark: spark_of(&g.id, "util"),
             spark_scale: Scale::Fixed(100.0),
             spark_capacity: spark_slots,
@@ -620,12 +631,31 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 x_labels,
             }
         };
+        let shared = match (g.gtt_used_bytes, g.gtt_total_bytes) {
+            (Some(u), Some(t)) => format!(
+                "{} of {}",
+                format::bytes_with(u, opts.units.mem),
+                format::bytes_with(t, opts.units.mem)
+            ),
+            (Some(u), None) => format::bytes_with(u, opts.units.mem),
+            (None, _) => NA.into(),
+        };
+        let gpu_fan = match (g.fan_rpm, g.fan_pct.filter(|v| v.is_finite())) {
+            (Some(r), Some(p)) => format!("{r} RPM · {} %", p.round() as i64),
+            (Some(r), None) => format!("{r} RPM"),
+            (None, Some(p)) => format!("{} %", p.round() as i64),
+            (None, None) => NA.into(),
+        };
+        let util = if g.suspended {
+            "Suspended".to_owned()
+        } else {
+            format::opt_percent_detail(g.util_pct)
+        };
         let driver = g
             .driver
             .clone()
             .map(|d| format!("{} · {}", vendor(g.vendor), d))
             .unwrap_or_else(|| vendor(g.vendor).into());
-        let util = format::opt_percent_detail(g.util_pct);
         let engines = g
             .engines
             .as_ref()
@@ -680,6 +710,9 @@ pub fn detail(s: &Snapshot, h: &HistoryStore, id: &str, opts: ViewOpts) -> Optio
                 fact("Utilization", util),
                 fact("VRAM", vram),
                 fact("Clock", format::freq(g.clock_mhz)),
+                fact("Memory clock", format::freq(g.mem_clock_mhz)),
+                fact("Shared memory", shared),
+                fact("Fan", gpu_fan),
                 fact("Power", format::power(g.power_w)),
                 fact("Temperature", format::temp(g.temp_c)),
                 fact("Video encode", format::opt_percent_detail(g.enc_pct)),

@@ -342,9 +342,13 @@ impl App {
         let about = adw::AboutDialog::builder()
             .application_name(APP_NAME)
             .version(env!("CARGO_PKG_VERSION"))
-            .comments("System monitor for Linux — performance, processes, and services.")
             .license_type(gtk::License::MitX11)
             .website("https://github.com/bjoernhar10/overlook")
+            .comments(if tm_core::is_flatpak() {
+                "System monitor for Linux — performance, processes, and services.\nRunning as Flatpak."
+            } else {
+                "System monitor for Linux — performance, processes, and services."
+            })
             .build();
         about.present(Some(&self.window));
     }
