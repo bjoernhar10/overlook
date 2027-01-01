@@ -11,7 +11,8 @@ use gtk::prelude::*;
 use tm_core::{ActionError, ProcInfo};
 
 use crate::actions::{self, KillSignal};
-use crate::format;
+use crate::dialogs;
+use crate::format::{self, UnitPrefs};
 use crate::row::{reconcile, ProcData, Row, RowKind};
 
 /// Desired node in the process tree.
@@ -58,6 +59,8 @@ fn leaf(prefix: &str, p: &ProcInfo, children: Vec<Node>) -> Node {
             name: p.name.clone(),
             pid: Some(p.pid),
             pids: vec![p.pid],
+            user: p.user.clone(),
+            cmdline: p.cmdline.clone(),
             cpu: p.cpu_pct.filter(|v| v.is_finite()).map(f64::from),
             mem: p.mem_bytes,
             swap: p.swap_bytes,
@@ -141,6 +144,7 @@ fn build_tree(processes: &[ProcInfo]) -> Vec<Node> {
                 gpu,
                 gpu_mem,
                 count,
+                ..Default::default()
             },
             children: if count > 1 { children } else { vec![] },
         });
@@ -191,7 +195,7 @@ fn build_tree(processes: &[ProcInfo]) -> Vec<Node> {
     ]
 }
 
-fn cell_strings(kind: RowKind, d: &ProcData) -> [String; 8] {
+fn cell_strings(kind: RowKind, d: &ProcData, units: UnitPrefs) -> [String; 8] {
     if kind == RowKind::Section {
         return [
             format!("{} ({})", d.name, d.count),
@@ -215,11 +219,11 @@ fn cell_strings(kind: RowKind, d: &ProcData) -> [String; 8] {
         d.cpu
             .map(|c| format::percent_whole(c as f32))
             .unwrap_or_else(|| "–".into()),
-        format::bytes(d.mem),
+        format::bytes_with(d.mem, units.mem),
         if d.swap == 0 {
             "–".into()
         } else {
-            format::bytes(d.swap)
+            format::bytes_with(d.swap, units.mem)
         },
         match d.disk {
             None => "–".into(),
@@ -230,14 +234,14 @@ fn cell_strings(kind: RowKind, d: &ProcData) -> [String; 8] {
             .map(|g| format::percent_whole(g as f32))
             .unwrap_or_else(|| format::NA.into()),
         d.gpu_mem
-            .map(format::bytes)
+            .map(|b| format::bytes_with(b, units.mem))
             .unwrap_or_else(|| format::NA.into()),
     ]
 }
 
-fn apply(row: &Row, n: &Node) {
+fn apply(row: &Row, n: &Node, units: UnitPrefs) {
     row.set_proc(n.data.clone());
-    let c = cell_strings(n.kind, &n.data);
+    let c = cell_strings(n.kind, &n.data, units);
     row.set_cells([&c[0], &c[1], &c[2], &c[3], &c[4], &c[5], &c[6], &c[7]]);
 }
 
@@ -315,17 +319,22 @@ fn sort_nodes(nodes: &mut [Node], col: SortCol, desc: bool) {
 }
 
 /// Updates row objects in place and reconciles child stores.
-fn sync_level(store: &gio::ListStore, nodes: &[Node], registry: &mut HashMap<String, Row>) {
+fn sync_level(
+    store: &gio::ListStore,
+    nodes: &[Node],
+    registry: &mut HashMap<String, Row>,
+    units: UnitPrefs,
+) {
     let mut desired = Vec::with_capacity(nodes.len());
     for n in nodes {
         let row = registry
             .entry(n.key.clone())
             .or_insert_with(|| Row::new(&n.key, n.kind))
             .clone();
-        apply(&row, n);
+        apply(&row, n, units);
         if !n.children.is_empty() {
             let child_store = row.ensure_children();
-            sync_level(&child_store, &n.children, registry);
+            sync_level(&child_store, &n.children, registry, units);
         } else if let Some(child_store) = row.children() {
             if child_store.n_items() > 0 {
                 child_store.remove_all();
@@ -402,8 +411,10 @@ pub struct AppsView {
     tree: gtk::TreeListModel,
     priv_banner: gtk::Box,
     show_all_btn: gtk::Button,
+    details_btn: gtk::Button,
     terminate_btn: gtk::Button,
     kill_btn: gtk::Button,
+    units: Cell<UnitPrefs>,
     summary: gtk::Label,
     toast: Box<dyn Fn(String)>,
     #[allow(clippy::type_complexity)]
@@ -633,6 +644,11 @@ impl AppsView {
         search.set_placeholder_text(Some("Search apps and processes"));
         search.set_hexpand(true);
 
+        let details_btn = gtk::Button::with_label("Details");
+        details_btn.add_css_class("action");
+        details_btn.set_sensitive(false);
+        details_btn.set_tooltip_text(Some("Show process details"));
+
         let terminate_btn = gtk::Button::with_label("End");
         terminate_btn.add_css_class("action");
         let kill_btn = gtk::Button::with_label("Force end");
@@ -649,6 +665,7 @@ impl AppsView {
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         bar.add_css_class("action-bar");
         bar.append(&summary);
+        bar.append(&details_btn);
         bar.append(&terminate_btn);
         bar.append(&kill_btn);
 
@@ -674,8 +691,10 @@ impl AppsView {
             tree,
             priv_banner,
             show_all_btn: show_all_btn.clone(),
+            details_btn: details_btn.clone(),
             terminate_btn: terminate_btn.clone(),
             kill_btn: kill_btn.clone(),
+            units: Cell::new(UnitPrefs::default()),
             summary,
             toast: Box::new(toast),
             on_priv_changed: RefCell::new(None),
@@ -729,11 +748,71 @@ impl AppsView {
         }
         {
             let t = Rc::downgrade(&this);
+            details_btn.connect_clicked(move |_| {
+                if let Some(t) = t.upgrade() {
+                    t.show_selected_details();
+                }
+            });
+        }
+        {
+            let t = Rc::downgrade(&this);
             terminate_btn.connect_clicked(move |_| {
                 if let Some(t) = t.upgrade() {
                     t.end_selected(KillMode::Terminate);
                 }
             });
+        }
+        // Right-click context menu on the process table.
+        {
+            let action_group = gio::SimpleActionGroup::new();
+            let add_act = |name: &str, f: fn(&Rc<Self>)| {
+                let act = gio::SimpleAction::new(name, None);
+                let weak = Rc::downgrade(&this);
+                act.connect_activate(move |_, _| {
+                    if let Some(t) = weak.upgrade() {
+                        f(&t);
+                    }
+                });
+                action_group.add_action(&act);
+            };
+            add_act("details", |t| t.show_selected_details());
+            add_act("end", |t| t.end_selected(KillMode::Terminate));
+            add_act("kill", |t| t.end_selected(KillMode::Kill));
+            add_act("open-location", |t| t.open_selected_location());
+            add_act("copy-pid", |t| t.copy_selected_pid());
+            add_act("copy-cmd", |t| t.copy_selected_cmdline());
+            view.insert_action_group("proc", Some(&action_group));
+
+            let menu = gio::Menu::new();
+            menu.append(Some("Details"), Some("proc.details"));
+            let sec_actions = gio::Menu::new();
+            sec_actions.append(Some("End"), Some("proc.end"));
+            sec_actions.append(Some("Force end"), Some("proc.kill"));
+            menu.append_section(None, &sec_actions);
+            let sec_util = gio::Menu::new();
+            sec_util.append(Some("Open file location"), Some("proc.open-location"));
+            sec_util.append(Some("Copy PID"), Some("proc.copy-pid"));
+            sec_util.append(Some("Copy command line"), Some("proc.copy-cmd"));
+            menu.append_section(None, &sec_util);
+
+            let popover = gtk::PopoverMenu::from_model(Some(&menu));
+            popover.set_parent(&view);
+            popover.set_has_arrow(false);
+            let pop_destroy = popover.clone();
+            view.connect_destroy(move |_| pop_destroy.unparent());
+
+            let gesture = gtk::GestureClick::new();
+            gesture.set_button(3);
+            let weak = Rc::downgrade(&this);
+            gesture.connect_pressed(move |_, _, x, y| {
+                let Some(t) = weak.upgrade() else { return };
+                if t.selected_row().is_some() {
+                    popover
+                        .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                    popover.popup();
+                }
+            });
+            view.add_controller(gesture);
         }
         {
             let t = Rc::downgrade(&this);
@@ -815,8 +894,93 @@ impl AppsView {
         let enabled = self
             .selected_row()
             .is_some_and(|r| r.kind() != RowKind::Section && !r.proc().pids.is_empty());
+        self.details_btn.set_sensitive(enabled);
         self.terminate_btn.set_sensitive(enabled);
         self.kill_btn.set_sensitive(enabled);
+    }
+
+    pub fn set_units(self: &Rc<Self>, units: UnitPrefs) {
+        if self.units.replace(units) != units {
+            self.rebuild();
+        }
+    }
+
+    pub fn end_selected_term(self: &Rc<Self>) {
+        self.end_selected(KillMode::Terminate);
+    }
+
+    pub fn end_selected_kill(self: &Rc<Self>) {
+        self.end_selected(KillMode::Kill);
+    }
+
+    pub fn show_selected_details(&self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let data = row.proc();
+        let Some(pid) = data.pid.or_else(|| data.pids.first().copied()) else {
+            return;
+        };
+        self.show_details_for_pid(pid);
+    }
+
+    pub fn show_details_for_pid(&self, pid: i32) {
+        let Some(win) = self.window.upgrade() else {
+            return;
+        };
+        let last = self.last.borrow();
+        let Some(p) = last.iter().find(|p| p.pid == pid) else {
+            return;
+        };
+        let details = actions::process_details(p);
+        dialogs::show_process_details(&win, &details, self.units.get());
+    }
+
+    pub fn first_pid(&self) -> Option<i32> {
+        self.last.borrow().first().map(|p| p.pid)
+    }
+
+    fn open_selected_location(&self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let data = row.proc();
+        let Some(pid) = data.pid.or_else(|| data.pids.first().copied()) else {
+            return;
+        };
+        if let Err(msg) = actions::open_file_location(pid, None) {
+            (self.toast)(msg);
+        }
+    }
+
+    fn copy_selected_pid(&self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let data = row.proc();
+        let Some(pid) = data.pid.or_else(|| data.pids.first().copied()) else {
+            return;
+        };
+        if let Some(display) = gtk::gdk::Display::default() {
+            display.clipboard().set_text(&pid.to_string());
+            (self.toast)(format!("Copied PID {pid}"));
+        }
+    }
+
+    fn copy_selected_cmdline(&self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let data = row.proc();
+        let text = if data.cmdline.trim().is_empty() {
+            data.name
+        } else {
+            data.cmdline
+        };
+        if let Some(display) = gtk::gdk::Display::default() {
+            display.clipboard().set_text(&text);
+            (self.toast)("Copied command line".into());
+        }
     }
 
     fn end_selected(self: &Rc<Self>, mode: KillMode) {
@@ -915,7 +1079,7 @@ impl AppsView {
         }
         {
             let mut registry = self.registry.borrow_mut();
-            sync_level(&self.root_store, &nodes, &mut registry);
+            sync_level(&self.root_store, &nodes, &mut registry, self.units.get());
             let alive = collect_keys(&nodes);
             registry.retain(|k, _| alive.contains(k));
         }
@@ -1042,7 +1206,7 @@ mod tests {
     fn process_cells_render_none_rates_as_dash_and_not_zero() {
         let mut p = proc_info(42, 1, "worker", None);
         let node = leaf("p", &p, vec![]);
-        let cells = cell_strings(node.kind, &node.data);
+        let cells = cell_strings(node.kind, &node.data, UnitPrefs::default());
         assert_eq!(cells[1], "42");
         assert_eq!(cells[2], "2%");
         assert_eq!(cells[3], "100 MiB");
@@ -1053,7 +1217,7 @@ mod tests {
         p.cpu_pct = None;
         p.disk_bps = None;
         let none_node = leaf("p", &p, vec![]);
-        let none_cells = cell_strings(none_node.kind, &none_node.data);
+        let none_cells = cell_strings(none_node.kind, &none_node.data, UnitPrefs::default());
         assert_eq!(none_cells[2], "–");
         assert_eq!(none_cells[5], "–");
     }

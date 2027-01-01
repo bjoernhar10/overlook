@@ -1,10 +1,18 @@
-//! Metric formatting for the UI (English locale, agreed IEC/decimal/bit units).
+//! Metric formatting for the UI (English locale, configurable IEC/SI and bit/byte units).
+
+use crate::settings::{MemUnit, NetUnit};
 
 /// Placeholder for values that hardware or drivers do not report.
 pub const NA: &str = "N/A";
 
 const KIB: f64 = 1024.0;
 const KILO: f64 = 1000.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnitPrefs {
+    pub mem: MemUnit,
+    pub net: NetUnit,
+}
 
 /// Number formatted with `decimals` fractional digits and an English decimal point.
 pub fn decimal(value: f64, decimals: usize) -> String {
@@ -40,13 +48,16 @@ pub fn opt_percent_detail(value: Option<f32>) -> String {
     value.map_or_else(|| NA.to_owned(), percent_detail)
 }
 
-/// Memory, VRAM, and capacity sizes in IEC binary units (B, KiB, MiB, GiB, TiB).
-pub fn bytes(value: u64) -> String {
-    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+/// Memory, VRAM, and capacity sizes in IEC (KiB/MiB/GiB) or SI (KB/MB/GB).
+pub fn bytes_with(value: u64, unit: MemUnit) -> String {
+    let (base, units) = match unit {
+        MemUnit::Iec => (KIB, ["B", "KiB", "MiB", "GiB", "TiB"]),
+        MemUnit::Si => (KILO, ["B", "KB", "MB", "GB", "TB"]),
+    };
     let mut idx = 0;
     let mut scaled = value as f64;
-    while scaled >= KIB && idx < units.len() - 1 {
-        scaled /= KIB;
+    while scaled >= base && idx < units.len() - 1 {
+        scaled /= base;
         idx += 1;
     }
     if idx == 0 {
@@ -57,16 +68,34 @@ pub fn bytes(value: u64) -> String {
     }
 }
 
-pub fn opt_bytes(value: Option<u64>) -> String {
-    value.map_or_else(|| NA.to_owned(), bytes)
+/// Default IEC byte formatter.
+#[cfg(test)]
+pub fn bytes(value: u64) -> String {
+    bytes_with(value, MemUnit::Iec)
 }
 
-/// Compact IEC byte label for graph Y-axes (e.g. `0`, `4.0 GiB`).
+pub fn opt_bytes_with(value: Option<u64>, unit: MemUnit) -> String {
+    value.map_or_else(|| NA.to_owned(), |v| bytes_with(v, unit))
+}
+
+#[allow(dead_code)]
+pub fn opt_bytes(value: Option<u64>) -> String {
+    opt_bytes_with(value, MemUnit::Iec)
+}
+
+/// Compact IEC byte label for graph Y-axes (e.g. `0 B`, `4.0 GiB`).
 pub fn bytes_axis(value: f64) -> String {
     if !value.is_finite() || value <= 0.0 {
         return "0 B".to_owned();
     }
-    bytes(value.round() as u64)
+    bytes_with(value.round() as u64, MemUnit::Iec)
+}
+
+pub fn bytes_axis_si(value: f64) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        return "0 B".to_owned();
+    }
+    trim_axis(bytes_with(value.round() as u64, MemUnit::Si))
 }
 
 /// Disk throughput in decimal units (B/s, KB/s, MB/s, GB/s, TB/s).
@@ -94,10 +123,19 @@ pub fn disk_rate_axis(bytes_per_sec: f64) -> String {
     trim_axis(disk_rate(bytes_per_sec.round() as u64))
 }
 
-/// Network throughput in decimal bits/s (bit/s, Kbit/s, Mbit/s, Gbit/s).
-/// Accepts raw bytes/s from tm-core and converts by multiplying by 8.
+/// Network throughput in decimal bits/s (bit/s..Gbit/s) or bytes/s (B/s..GB/s).
+/// Accepts raw bytes/s from tm-core.
+pub fn net_rate_with(bytes_per_sec: u64, unit: NetUnit) -> String {
+    match unit {
+        NetUnit::Bits => net_bits_per_sec(bytes_per_sec.saturating_mul(8) as f64),
+        NetUnit::Bytes => disk_rate(bytes_per_sec),
+    }
+}
+
+/// Default network throughput in bits/s.
+#[allow(dead_code)]
 pub fn net_rate(bytes_per_sec: u64) -> String {
-    net_bits_per_sec(bytes_per_sec.saturating_mul(8) as f64)
+    net_rate_with(bytes_per_sec, NetUnit::Bits)
 }
 
 /// Formats a value already in bits/s (used by network graph axes and helpers).
@@ -120,12 +158,16 @@ pub fn net_bits_per_sec(bits_per_sec: f64) -> String {
     }
 }
 
-/// Compact network throughput label for graph Y-axes (input is in bits/s).
-pub fn net_rate_axis(bits_per_sec: f64) -> String {
-    if !bits_per_sec.is_finite() || bits_per_sec <= 0.0 {
+/// Compact network throughput label for graph Y-axes (input is in bytes/s).
+pub fn net_rate_axis_bits(bytes_per_sec: f64) -> String {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
         return "0 bit/s".to_owned();
     }
-    trim_axis(net_bits_per_sec(bits_per_sec))
+    trim_axis(net_bits_per_sec(bytes_per_sec * 8.0))
+}
+
+pub fn net_rate_axis_bytes(bytes_per_sec: f64) -> String {
+    disk_rate_axis(bytes_per_sec)
 }
 
 fn trim_axis(label: String) -> String {
@@ -168,7 +210,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bytes_scale_with_iec_binary_units() {
+    fn bytes_scale_with_iec_and_si_units() {
         assert_eq!(bytes(0), "0 B");
         assert_eq!(bytes(1023), "1023 B");
         assert_eq!(bytes(1024), "1.0 KiB");
@@ -178,6 +220,10 @@ mod tests {
         assert_eq!(bytes(3 * 1024u64.pow(4)), "3.0 TiB");
         assert_eq!(bytes_axis(0.0), "0 B");
         assert_eq!(bytes_axis(4.0 * 1024.0 * 1024.0 * 1024.0), "4.0 GiB");
+
+        assert_eq!(bytes_with(1_000, MemUnit::Si), "1.0 KB");
+        assert_eq!(bytes_with(1_500_000, MemUnit::Si), "1.5 MB");
+        assert_eq!(bytes_with(4_000_000_000, MemUnit::Si), "4.0 GB");
     }
 
     #[test]
@@ -193,14 +239,18 @@ mod tests {
     }
 
     #[test]
-    fn network_rates_convert_bytes_to_decimal_bits_per_second() {
+    fn network_rates_support_both_bits_and_bytes_modes() {
         assert_eq!(net_rate(0), "0 bit/s");
         assert_eq!(net_rate(125), "1.0 Kbit/s");
         assert_eq!(net_rate(125_000), "1.0 Mbit/s");
         assert_eq!(net_rate(12_500_000), "100 Mbit/s");
         assert_eq!(net_rate(125_000_000), "1.0 Gbit/s");
-        assert_eq!(net_rate_axis(0.0), "0 bit/s");
-        assert_eq!(net_rate_axis(10_000_000.0), "10 Mbit/s");
+        assert_eq!(net_rate_axis_bits(0.0), "0 bit/s");
+        assert_eq!(net_rate_axis_bits(1_250_000.0), "10 Mbit/s");
+
+        assert_eq!(net_rate_with(125_000, NetUnit::Bytes), "125 KB/s");
+        assert_eq!(net_rate_with(1_500_000, NetUnit::Bytes), "1.5 MB/s");
+        assert_eq!(net_rate_axis_bytes(1_500_000.0), "1.5 MB/s");
     }
 
     #[test]

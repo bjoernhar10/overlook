@@ -1,7 +1,15 @@
-//! Spacing, corner radii and CSS setup.
+//! Theme palettes, per-device accent tokens, spacing, corner radii, and live CSS setup.
 //!
-//! Radii are defined once here and injected into `style.css`, so every surface
-//! shares the same geometry without duplicating literals.
+//! Every surface, text tier, border, and device accent is defined here and
+//! injected into `style.css` — no hardcoded colors in widgets or CSS.
+
+use std::cell::{Cell, RefCell};
+
+use gtk::prelude::*;
+
+use crate::devices::DeviceKind;
+use crate::graph::{rgb, Rgb};
+use crate::settings::ThemeKind;
 
 /// Standard radii in pixels, ordered from outer surface to inner control.
 pub struct Radius {
@@ -22,7 +30,7 @@ pub const RADIUS: Radius = Radius {
 
 pub const RADIUS_SMALL: u32 = RADIUS.small;
 
-/// Spacing scale in pixels.
+/// Spacing scale in pixels (4 px grid).
 pub mod space {
     pub const XS: i32 = 4;
     pub const S: i32 = 8;
@@ -31,9 +39,204 @@ pub mod space {
     pub const XL: i32 = 24;
 }
 
+/// Complete color token set for a theme.
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub base: &'static str,
+    pub mantle: &'static str,
+    pub surface0: &'static str,
+    pub surface1: &'static str,
+    pub surface2: &'static str,
+    pub text: &'static str,
+    pub subtext: &'static str,
+    pub muted: &'static str,
+    pub focus: &'static str,
+    pub hover_rgba: &'static str,
+    pub row_sep_rgba: &'static str,
+    pub select_rgba: &'static str,
+    pub header_accent: &'static str,
+    pub header_tint_rgba: &'static str,
+    pub running: &'static str,
+    pub failed: &'static str,
+    pub danger_border_rgba: &'static str,
+    pub danger_hover_rgba: &'static str,
+    // Per-device accent hex strings (for CSS injection)
+    pub cpu_hex: &'static str,
+    pub mem_hex: &'static str,
+    pub disk_hex: &'static str,
+    pub net_hex: &'static str,
+    pub gpu_hex: &'static str,
+    pub fan_hex: &'static str,
+    // Subtle low-alpha border tints for main graph cards
+    pub cpu_border_rgba: &'static str,
+    pub mem_border_rgba: &'static str,
+    pub disk_border_rgba: &'static str,
+    pub net_border_rgba: &'static str,
+    pub gpu_border_rgba: &'static str,
+    pub fan_border_rgba: &'static str,
+    // Cairo RGB values
+    pub panel_rgb: Rgb,
+    pub axis_rgb: Rgb,
+    pub grid_rgba: (f64, f64, f64, f64),
+    pub cpu_rgb: Rgb,
+    pub mem_rgb: Rgb,
+    pub disk_rgb: Rgb,
+    pub disk_alt_rgb: Rgb,
+    pub net_rgb: Rgb,
+    pub net_alt_rgb: Rgb,
+    pub gpu_rgb: Rgb,
+    pub gpu_alt_rgb: Rgb,
+    pub fan_rgb: Rgb,
+}
+
+const MOCHA: Palette = Palette {
+    base: "#1e1e2e",
+    mantle: "#181825",
+    surface0: "#313244",
+    surface1: "#45475a",
+    surface2: "#585b70",
+    text: "#cdd6f4",
+    subtext: "#a6adc8",
+    muted: "#9399b2",
+    focus: "#89b4fa",
+    hover_rgba: "rgba(205, 214, 244, 0.05)",
+    row_sep_rgba: "rgba(205, 214, 244, 0.05)",
+    select_rgba: "rgba(180, 190, 254, 0.14)",
+    header_accent: "#b4befe",
+    header_tint_rgba: "rgba(180, 190, 254, 0.05)",
+    running: "#a6e3a1",
+    failed: "#f38ba8",
+    danger_border_rgba: "rgba(243, 139, 168, 0.35)",
+    danger_hover_rgba: "rgba(243, 139, 168, 0.14)",
+    cpu_hex: "#89b4fa",
+    mem_hex: "#b4befe",
+    disk_hex: "#a6e3a1",
+    net_hex: "#cba6f7",
+    gpu_hex: "#fab387",
+    fan_hex: "#94e2d5",
+    cpu_border_rgba: "rgba(137, 180, 250, 0.24)",
+    mem_border_rgba: "rgba(180, 190, 254, 0.24)",
+    disk_border_rgba: "rgba(166, 227, 161, 0.24)",
+    net_border_rgba: "rgba(203, 166, 247, 0.24)",
+    gpu_border_rgba: "rgba(250, 179, 135, 0.24)",
+    fan_border_rgba: "rgba(148, 226, 213, 0.24)",
+    panel_rgb: rgb(0x181825),
+    axis_rgb: rgb(0x9399b2),
+    grid_rgba: (0.804, 0.839, 0.957, 0.08),
+    cpu_rgb: rgb(0x89b4fa),
+    mem_rgb: rgb(0xb4befe),
+    disk_rgb: rgb(0xa6e3a1),
+    disk_alt_rgb: rgb(0x94e2d5),
+    net_rgb: rgb(0xcba6f7),
+    net_alt_rgb: rgb(0xf5c2e7),
+    gpu_rgb: rgb(0xfab387),
+    gpu_alt_rgb: rgb(0xf9e2af),
+    fan_rgb: rgb(0x94e2d5),
+};
+
+const GRAY: Palette = Palette {
+    base: "#18181a",
+    mantle: "#131315",
+    surface0: "#262629",
+    surface1: "#36363b",
+    surface2: "#4b4b52",
+    text: "#e4e4e7",
+    subtext: "#a1a1aa",
+    muted: "#7c7c86",
+    focus: "#a1a1aa",
+    hover_rgba: "rgba(228, 228, 231, 0.05)",
+    row_sep_rgba: "rgba(228, 228, 231, 0.05)",
+    select_rgba: "rgba(228, 228, 231, 0.11)",
+    header_accent: "#7c7c86",
+    header_tint_rgba: "rgba(228, 228, 231, 0.03)",
+    running: "#8eb093",
+    failed: "#c48891",
+    danger_border_rgba: "rgba(196, 136, 145, 0.35)",
+    danger_hover_rgba: "rgba(196, 136, 145, 0.14)",
+    // Muted, desaturated per-device accents so series stay distinguishable on neutral gray.
+    cpu_hex: "#8ca4be",
+    mem_hex: "#9e9bbc",
+    disk_hex: "#8eab92",
+    net_hex: "#a898b5",
+    gpu_hex: "#bd9c88",
+    fan_hex: "#86a8ab",
+    cpu_border_rgba: "rgba(140, 164, 190, 0.24)",
+    mem_border_rgba: "rgba(158, 155, 188, 0.24)",
+    disk_border_rgba: "rgba(142, 171, 146, 0.24)",
+    net_border_rgba: "rgba(168, 152, 181, 0.24)",
+    gpu_border_rgba: "rgba(189, 156, 136, 0.24)",
+    fan_border_rgba: "rgba(134, 168, 171, 0.24)",
+    panel_rgb: rgb(0x131315),
+    axis_rgb: rgb(0x7c7c86),
+    grid_rgba: (0.894, 0.894, 0.906, 0.07),
+    cpu_rgb: rgb(0x8ca4be),
+    mem_rgb: rgb(0x9e9bbc),
+    disk_rgb: rgb(0x8eab92),
+    disk_alt_rgb: rgb(0x86a8ab),
+    net_rgb: rgb(0xa898b5),
+    net_alt_rgb: rgb(0xb89ea8),
+    gpu_rgb: rgb(0xbd9c88),
+    gpu_alt_rgb: rgb(0xb8b08c),
+    fan_rgb: rgb(0x86a8ab),
+};
+
+thread_local! {
+    static ACTIVE_THEME: Cell<ThemeKind> = const { Cell::new(ThemeKind::Mocha) };
+    static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+}
+
+pub fn palette(theme: ThemeKind) -> Palette {
+    match theme {
+        ThemeKind::Mocha => MOCHA,
+        ThemeKind::Gray => GRAY,
+    }
+}
+
+pub fn current_theme() -> ThemeKind {
+    ACTIVE_THEME.with(Cell::get)
+}
+
+pub fn current_palette() -> Palette {
+    palette(current_theme())
+}
+
+/// Single authoritative DeviceKind -> accent color mapping.
+pub fn device_accent(theme: ThemeKind, kind: DeviceKind) -> Rgb {
+    let p = palette(theme);
+    match kind {
+        DeviceKind::Cpu => p.cpu_rgb,
+        DeviceKind::Mem => p.mem_rgb,
+        DeviceKind::Disk => p.disk_rgb,
+        DeviceKind::Net => p.net_rgb,
+        DeviceKind::Gpu => p.gpu_rgb,
+        DeviceKind::Fan => p.fan_rgb,
+    }
+}
+
+pub fn device_css_class(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Cpu => "accent-cpu",
+        DeviceKind::Mem => "accent-mem",
+        DeviceKind::Disk => "accent-disk",
+        DeviceKind::Net => "accent-net",
+        DeviceKind::Gpu => "accent-gpu",
+        DeviceKind::Fan => "accent-fan",
+    }
+}
+
+pub const ALL_DEVICE_CLASSES: [&str; 6] = [
+    "accent-cpu",
+    "accent-mem",
+    "accent-disk",
+    "accent-net",
+    "accent-gpu",
+    "accent-fan",
+];
+
 const TEMPLATE: &str = include_str!("style.css");
 
-pub fn css() -> String {
+pub fn css_for(theme: ThemeKind) -> String {
+    let p = palette(theme);
     let mut css = TEMPLATE.to_owned();
     for (name, value) in [
         ("xs", space::XS),
@@ -42,29 +245,77 @@ pub fn css() -> String {
         ("l", space::L),
         ("xl", space::XL),
     ] {
-        css = css.replace(&format!("@s-{name};"), &format!("{}px;", value));
-        css = css.replace(&format!("@s-{name} "), &format!("{}px ", value));
+        css = css.replace(&format!("@s-{name};"), &format!("{value}px;"));
+        css = css.replace(&format!("@s-{name} "), &format!("{value}px "));
     }
-    css.replace("@r-panel", &format!("{}px", RADIUS.panel))
-        .replace("@r-item", &format!("{}px", RADIUS.item))
-        .replace("@r-control", &format!("{}px", RADIUS.control))
-        .replace("@r-small", &format!("{}px", RADIUS.small))
-        .replace("@r-none", &format!("{}px", RADIUS.none))
+    for (token, value) in [
+        ("@r-panel", format!("{}px", RADIUS.panel)),
+        ("@r-item", format!("{}px", RADIUS.item)),
+        ("@r-control", format!("{}px", RADIUS.control)),
+        ("@r-small", format!("{}px", RADIUS.small)),
+        ("@r-none", format!("{}px", RADIUS.none)),
+    ] {
+        css = css.replace(token, &value);
+    }
+    for (token, value) in [
+        ("@c-base", p.base),
+        ("@c-mantle", p.mantle),
+        ("@c-surface0", p.surface0),
+        ("@c-surface1", p.surface1),
+        ("@c-surface2", p.surface2),
+        ("@c-text", p.text),
+        ("@c-subtext", p.subtext),
+        ("@c-muted", p.muted),
+        ("@c-focus", p.focus),
+        ("@c-hover", p.hover_rgba),
+        ("@c-row-sep", p.row_sep_rgba),
+        ("@c-select", p.select_rgba),
+        ("@c-header-accent", p.header_accent),
+        ("@c-header-tint", p.header_tint_rgba),
+        ("@c-running", p.running),
+        ("@c-failed", p.failed),
+        ("@c-danger-border", p.danger_border_rgba),
+        ("@c-danger-hover", p.danger_hover_rgba),
+        ("@c-cpu-border", p.cpu_border_rgba),
+        ("@c-mem-border", p.mem_border_rgba),
+        ("@c-disk-border", p.disk_border_rgba),
+        ("@c-net-border", p.net_border_rgba),
+        ("@c-gpu-border", p.gpu_border_rgba),
+        ("@c-fan-border", p.fan_border_rgba),
+        ("@c-cpu", p.cpu_hex),
+        ("@c-mem", p.mem_hex),
+        ("@c-disk", p.disk_hex),
+        ("@c-net", p.net_hex),
+        ("@c-gpu", p.gpu_hex),
+        ("@c-fan", p.fan_hex),
+    ] {
+        css = css.replace(token, value);
+    }
+    css
 }
 
-pub fn install() {
-    let provider = gtk::CssProvider::new();
-    provider.load_from_string(&css());
-    if let Some(display) = gtk::gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-    }
+/// Applies the selected theme live without restarting the application.
+pub fn apply(theme: ThemeKind) {
+    ACTIVE_THEME.with(|t| t.set(theme));
+    let css = css_for(theme);
+    PROVIDER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(provider) = guard.as_ref() {
+            provider.load_from_string(&css);
+        } else {
+            let provider = gtk::CssProvider::new();
+            provider.load_from_string(&css);
+            if let Some(display) = gtk::gdk::Display::default() {
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &provider,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
+            }
+            *guard = Some(provider);
+        }
+    });
 }
-
-use gtk::prelude::*;
 
 fn children(widget: &gtk::Widget) -> Vec<gtk::Widget> {
     let mut out = Vec::new();
@@ -82,7 +333,11 @@ pub fn align_numeric_headers(
     numeric: &'static [usize],
     tooltip: Option<(usize, &'static str)>,
 ) {
-    fn apply(view: &gtk::ColumnView, numeric: &[usize], tooltip: Option<(usize, &'static str)>) {
+    fn apply_headers(
+        view: &gtk::ColumnView,
+        numeric: &[usize],
+        tooltip: Option<(usize, &'static str)>,
+    ) {
         let Some(header) = children(view.upcast_ref())
             .into_iter()
             .find(|w| w.css_name() == "header")
@@ -114,8 +369,6 @@ pub fn align_numeric_headers(
                                 label.set_hexpand(true);
                                 label.set_xalign(1.0);
                             } else {
-                                // Keep the sort indicator before the label so the
-                                // heading ends on the same edge as the numbers.
                                 inner.set_halign(gtk::Align::Start);
                                 b.reorder_child_after(&inner, None::<&gtk::Widget>);
                             }
@@ -127,11 +380,11 @@ pub fn align_numeric_headers(
     }
     let weak = view.downgrade();
     view.connect_map(move |view| {
-        apply(view, numeric, tooltip);
+        apply_headers(view, numeric, tooltip);
         let weak = weak.clone();
         gtk::glib::idle_add_local_once(move || {
             if let Some(view) = weak.upgrade() {
-                apply(&view, numeric, tooltip);
+                apply_headers(&view, numeric, tooltip);
             }
         });
     });
@@ -153,4 +406,40 @@ pub fn bind_tooltip(label: &gtk::Label) {
         tooltip.set_text(Some(&text));
         true
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_theme_palette_resolves_all_css_tokens_and_device_accents() {
+        for theme in ThemeKind::ALL {
+            let p = palette(theme);
+            assert!(p.base.starts_with('#'));
+            assert!(p.mantle.starts_with('#'));
+            assert!(p.text.starts_with('#'));
+            assert!(p.subtext.starts_with('#'));
+            assert!(p.muted.starts_with('#'));
+            for kind in [
+                DeviceKind::Cpu,
+                DeviceKind::Mem,
+                DeviceKind::Disk,
+                DeviceKind::Net,
+                DeviceKind::Gpu,
+                DeviceKind::Fan,
+            ] {
+                let (r, g, b) = device_accent(theme, kind);
+                assert!((0.0..=1.0).contains(&r));
+                assert!((0.0..=1.0).contains(&g));
+                assert!((0.0..=1.0).contains(&b));
+            }
+            let rendered = css_for(theme);
+            assert!(
+                !rendered.contains("@c-") && !rendered.contains("@s-") && !rendered.contains("@r-"),
+                "unresolved token in {:?} CSS",
+                theme
+            );
+        }
+    }
 }

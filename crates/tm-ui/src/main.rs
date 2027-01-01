@@ -6,12 +6,14 @@
 mod actions;
 mod apps;
 mod devices;
+mod dialogs;
 mod format;
 mod graph;
 mod history;
 mod performance;
 mod row;
 mod services;
+mod settings;
 mod theme;
 
 use std::path::PathBuf;
@@ -22,12 +24,15 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use relm4::{ComponentParts, ComponentSender, RelmApp, SimpleComponent};
-use tm_core::{Sampler, Snapshot};
+use tm_core::Snapshot;
 
 use crate::apps::AppsView;
+use crate::devices::ViewOpts;
+use crate::format::UnitPrefs;
 use crate::history::HistoryStore;
 use crate::performance::PerformanceView;
 use crate::services::ServicesView;
+use crate::settings::{GraphWindow, MemUnit, NetUnit, Settings, ThemeKind, UpdateInterval};
 
 const APP_ID: &str = "io.github.bjoernhar10.overlook";
 const APP_NAME: &str = "Overlook";
@@ -47,7 +52,7 @@ fn parse_args() -> Result<Option<Options>, String> {
             "-h" | "--help" => {
                 println!(
                     "{APP_NAME} {}
-                     Usage: overlook [--help | --version] [--screenshot-dir DIR] [--screenshot-after SECONDS]",
+Usage: overlook [--help | --version] [--screenshot-dir DIR] [--screenshot-after SECONDS]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(None);
@@ -104,11 +109,20 @@ enum Msg {
     Poll,
     Switch(Tab),
     SelectDevice,
+    SetWindow(GraphWindow),
+    SetTheme(ThemeKind),
+    SetInterval(UpdateInterval),
+    SetMemUnit(MemUnit),
+    SetNetUnit(NetUnit),
     ToggleSearch,
     CloseSearch,
     ReloadServices,
     TogglePrivilegedReads(bool),
+    EndProcess(bool),
+    Preferences,
+    Shortcuts,
     About,
+    Quit,
     CaptureScreenshots,
 }
 
@@ -117,6 +131,7 @@ struct App {
     history: HistoryStore,
     last_snapshot: Option<Snapshot>,
     services_loaded: bool,
+    settings: Settings,
     tab: Tab,
     search_open: bool,
     window: adw::ApplicationWindow,
@@ -132,27 +147,66 @@ struct App {
     apps: Rc<AppsView>,
     services: Rc<ServicesView>,
     screenshot_dir: Option<PathBuf>,
+    sender: ComponentSender<Self>,
 }
 
 impl App {
-    fn show_toast(&self, text: &str) {
-        let toast = adw::Toast::new(text);
-        toast.set_timeout(3);
-        self.toast_overlay.add_toast(toast);
-    }
-
-    fn set_search_open(&mut self, open: bool) {
-        self.search_open = open;
-        self.search_revealer.set_reveal_child(open);
-        if self.search_btn.is_active() != open {
-            self.search_btn.set_active(open);
-        }
-        if open {
-            self.focus_active_search();
+    fn view_opts(&self) -> ViewOpts {
+        ViewOpts {
+            theme: self.settings.theme,
+            window: self.settings.graph_window,
+            interval: self.settings.update_interval,
+            units: UnitPrefs {
+                mem: self.settings.mem_unit,
+                net: self.settings.net_unit,
+            },
         }
     }
 
-    fn focus_active_search(&self) {
+    fn unit_prefs(&self) -> UnitPrefs {
+        UnitPrefs {
+            mem: self.settings.mem_unit,
+            net: self.settings.net_unit,
+        }
+    }
+
+    fn refresh_views(&self) {
+        let units = self.unit_prefs();
+        self.apps.set_units(units);
+        self.services.set_units(units);
+        if let Some(snap) = self.last_snapshot.as_ref() {
+            self.perf.update(snap, &self.history, self.view_opts());
+        }
+    }
+
+    fn toast(&self, text: String) {
+        let t = adw::Toast::new(&text);
+        t.set_timeout(3);
+        self.toast_overlay.add_toast(t);
+    }
+
+    fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.stack.set_visible_child_name(tab.name());
+        self.search_stack.set_visible_child_name(tab.name());
+        let idx = match tab {
+            Tab::Performance => 0,
+            Tab::Processes => 1,
+            Tab::Services => 2,
+        };
+        if !self.tab_btns[idx].is_active() {
+            self.tab_btns[idx].set_active(true);
+        }
+        if tab == Tab::Services && !self.services_loaded {
+            self.services_loaded = true;
+            self.services.reload();
+        }
+        if self.search_open {
+            self.focus_search();
+        }
+    }
+
+    fn focus_search(&self) {
         match self.tab {
             Tab::Performance => {
                 self.perf_search.grab_focus();
@@ -166,106 +220,155 @@ impl App {
         }
     }
 
-    fn capture_screenshots(&self, sender: ComponentSender<Self>) {
+    fn set_search_open(&mut self, open: bool) {
+        self.search_open = open;
+        self.search_revealer.set_reveal_child(open);
+        if self.search_btn.is_active() != open {
+            self.search_btn.set_active(open);
+        }
+        if open {
+            self.focus_search();
+        } else {
+            self.perf_search.set_text("");
+            self.apps.search.set_text("");
+            self.services.search.set_text("");
+        }
+    }
+
+    fn open_preferences(&self) -> adw::PreferencesDialog {
+        let s1 = self.sender.clone();
+        let s2 = self.sender.clone();
+        let s3 = self.sender.clone();
+        let s4 = self.sender.clone();
+        let s5 = self.sender.clone();
+        let s6 = self.sender.clone();
+        dialogs::show_preferences(
+            &self.window,
+            &self.settings,
+            actions::privileged_reads_enabled(),
+            dialogs::PrefCallbacks {
+                on_theme: Box::new(move |t| s1.input(Msg::SetTheme(t))),
+                on_interval: Box::new(move |iv| s2.input(Msg::SetInterval(iv))),
+                on_window: Box::new(move |w| s3.input(Msg::SetWindow(w))),
+                on_mem_unit: Box::new(move |u| s4.input(Msg::SetMemUnit(u))),
+                on_net_unit: Box::new(move |u| s5.input(Msg::SetNetUnit(u))),
+                on_privileged: Box::new(move |v| s6.input(Msg::TogglePrivilegedReads(v))),
+            },
+        )
+    }
+
+    fn show_about(&self) {
+        let about = adw::AboutDialog::builder()
+            .application_name(APP_NAME)
+            .version(env!("CARGO_PKG_VERSION"))
+            .comments("System monitor for Linux — performance, processes, and services.")
+            .license_type(gtk::License::MitX11)
+            .website("https://github.com/bjoernhar10/overlook")
+            .build();
+        about.present(Some(&self.window));
+    }
+
+    fn capture_screenshots(&mut self) {
         let Some(dir) = self.screenshot_dir.clone() else {
             return;
         };
-        let _ = std::fs::create_dir_all(&dir);
-        let window = self.window.clone();
-        let stack = self.stack.clone();
-        let perf = self.perf.clone();
-        let tab_btns = self.tab_btns.clone();
-        let services = self.services.clone();
-        let gpu_id = self
-            .last_snapshot
-            .as_ref()
-            .and_then(|s| s.gpus.first().map(|g| g.id.clone()))
-            .unwrap_or_else(|| "gpu:0000:03:00.0".to_owned());
-
-        let mut all = Vec::new();
-        if std::env::var_os("TM_SCREENSHOT_ALL").is_some() {
-            if let Some(snap) = self.last_snapshot.as_ref() {
-                for d in devices::devices(snap, &self.history) {
-                    let name = match d.kind {
-                        devices::DeviceKind::Cpu => "cpu".to_owned(),
-                        devices::DeviceKind::Mem => "memory".to_owned(),
-                        devices::DeviceKind::Gpu => "gpu".to_owned(),
-                        devices::DeviceKind::Fan => "fan".to_owned(),
-                        devices::DeviceKind::Disk | devices::DeviceKind::Net => {
-                            d.title.to_lowercase().replace(' ', "-")
-                        }
-                    };
-                    all.push((name, Tab::Performance, Some(d.id)));
-                }
-            }
-            all.push(("processes".to_owned(), Tab::Processes, None));
-            all.push(("services".to_owned(), Tab::Services, None));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("screenshot-dir: {e}");
+            self.window.close();
+            return;
         }
+        let mut plan: Vec<(String, Tab, Option<String>, Option<&'static str>)> = Vec::new();
+        for id in self.perf.device_ids() {
+            let safe: String = id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            plan.push((format!("perf-{safe}.png"), Tab::Performance, Some(id), None));
+        }
+        plan.push(("processes.png".into(), Tab::Processes, None, None));
+        plan.push(("services.png".into(), Tab::Services, None, None));
+        plan.push((
+            "preferences.png".into(),
+            Tab::Performance,
+            Some("cpu".into()),
+            Some("prefs"),
+        ));
+        plan.push((
+            "process-details.png".into(),
+            Tab::Processes,
+            None,
+            Some("proc-details"),
+        ));
+
+        let window = self.window.clone();
+        let perf = self.perf.clone();
+        let apps = self.apps.clone();
+        let sender = self.sender.clone();
+        self.services_loaded = true;
+        self.services.reload();
+        let first_pid = apps.first_pid();
+
         glib::spawn_future_local(async move {
-            let shots: Vec<(String, Tab, Option<String>)> = if all.is_empty() {
-                vec![
-                    (
-                        "01-performance-cpu".into(),
-                        Tab::Performance,
-                        Some("cpu".into()),
-                    ),
-                    ("02-performance-gpu".into(), Tab::Performance, Some(gpu_id)),
-                    ("03-processes".into(), Tab::Processes, None),
-                    ("04-services".into(), Tab::Services, None),
-                ]
-            } else {
-                all
-            };
-            for (name, tab, device) in shots {
-                stack.set_visible_child_name(tab.name());
-                for (i, btn) in tab_btns.iter().enumerate() {
-                    let active = matches!(
-                        (i, tab),
-                        (0, Tab::Performance) | (1, Tab::Processes) | (2, Tab::Services)
-                    );
-                    btn.set_active(active);
-                }
-                if tab == Tab::Services {
-                    services.reload();
-                }
-                if let Some(ref id) = device {
-                    perf.select(id);
+            glib::timeout_future(Duration::from_millis(450)).await;
+            for (file, tab, dev, overlay) in plan {
+                sender.input(Msg::Switch(tab));
+                if let Some(id) = dev {
+                    perf.select(&id);
                     sender.input(Msg::SelectDevice);
                 }
-                glib::timeout_future(Duration::from_millis(500)).await;
-                let path = dir.join(format!("{name}.png"));
-                save_widget_png(&window, &path);
+                glib::timeout_future(Duration::from_millis(260)).await;
+                if overlay == Some("prefs") {
+                    sender.input(Msg::Preferences);
+                    glib::timeout_future(Duration::from_millis(260)).await;
+                } else if overlay == Some("proc-details") {
+                    if let Some(pid) = first_pid {
+                        apps.show_details_for_pid(pid);
+                        glib::timeout_future(Duration::from_millis(260)).await;
+                    }
+                }
+                let path = dir.join(&file);
+                if let Err(e) = render_widget_png(&window, &path) {
+                    eprintln!("screenshot {file}: {e}");
+                }
+                if overlay.is_some() {
+                    // Close modal dialog via Escape key or closing visible dialog.
+                    if let Some(d) = window.visible_dialog() {
+                        d.force_close();
+                        glib::timeout_future(Duration::from_millis(120)).await;
+                    }
+                }
             }
             window.close();
         });
     }
 }
 
-fn save_widget_png(widget: &impl IsA<gtk::Widget>, path: &std::path::Path) {
+fn render_widget_png(widget: &impl IsA<gtk::Widget>, path: &std::path::Path) -> Result<(), String> {
     let paintable = gtk::WidgetPaintable::new(Some(widget));
-    // Capture the complete window surface, including its decoration.
-    let native = match widget.native() {
-        Some(n) => n,
-        None => return,
-    };
-    let (w, h) = native
-        .surface()
-        .filter(|_| std::env::var_os("TM_SCREENSHOT_SIZE").is_some())
-        .map(|s| (s.width(), s.height()))
-        .unwrap_or((widget.width().max(1), widget.height().max(1)));
-    let w = w.max(1);
-    let h = h.max(1);
+    let w = widget.width().max(1);
+    let h = widget.height().max(1);
     let snapshot = gtk::Snapshot::new();
     paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
-    let Some(node) = snapshot.to_node() else {
-        return;
-    };
-    let Some(renderer) = native.renderer() else {
-        return;
-    };
-    let bounds = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
-    let texture = renderer.render_texture(&node, Some(&bounds));
-    let _ = texture.save_to_png(path);
+    let node = snapshot
+        .to_node()
+        .ok_or_else(|| "empty render node".to_owned())?;
+    let native = widget
+        .native()
+        .ok_or_else(|| "widget has no native".to_owned())?;
+    let renderer = native
+        .renderer()
+        .ok_or_else(|| "native has no GSK renderer".to_owned())?;
+    let rect = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+    let texture = renderer.render_texture(&node, Some(&rect));
+    texture
+        .save_to_png(path)
+        .map_err(|e| format!("save_to_png failed: {e}"))
 }
 
 impl SimpleComponent for App {
@@ -276,16 +379,16 @@ impl SimpleComponent for App {
     type Widgets = ();
 
     fn init_root() -> Self::Root {
-        let size = std::env::var("TM_SCREENSHOT_SIZE").ok().and_then(|v| {
-            let (w, h) = v.split_once('x')?;
-            Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?))
-        });
-        let (width, height) = size.unwrap_or((1280, 820));
-        adw::ApplicationWindow::builder()
+        let style = adw::StyleManager::default();
+        style.set_color_scheme(adw::ColorScheme::ForceDark);
+        let win = adw::ApplicationWindow::builder()
             .title(APP_NAME)
-            .default_width(width)
-            .default_height(height)
-            .build()
+            .default_width(1280)
+            .default_height(800)
+            .build();
+        win.set_size_request(900, 600);
+        win.add_css_class("overlook");
+        win
     }
 
     fn init(
@@ -293,95 +396,100 @@ impl SimpleComponent for App {
         window: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
-        theme::install();
-
-        window.add_css_class("overlook");
-        window.set_size_request(760, 500);
+        let settings = Settings::load();
+        theme::apply(settings.theme);
 
         let toast_overlay = adw::ToastOverlay::new();
-        let make_toast = {
+        let to_toast = {
             let overlay = toast_overlay.clone();
-            move |text: String| {
-                let toast = adw::Toast::new(&text);
-                toast.set_timeout(3);
-                overlay.add_toast(toast);
+            move |msg: String| {
+                let t = adw::Toast::new(&msg);
+                t.set_timeout(3);
+                overlay.add_toast(t);
             }
         };
 
-        let perf = PerformanceView::new();
+        let perf = PerformanceView::new(settings.graph_window);
         {
             let s = sender.clone();
-            perf.set_on_select(move |_| s.input(Msg::SelectDevice));
+            perf.set_on_select(move || s.input(Msg::SelectDevice));
         }
-        let apps = AppsView::new(&window, make_toast.clone());
-        let services = ServicesView::new(make_toast);
+        {
+            let s = sender.clone();
+            perf.set_on_window_change(move |w| s.input(Msg::SetWindow(w)));
+        }
+        let apps = AppsView::new(&window, to_toast.clone());
+        let services = ServicesView::new(&window, to_toast);
+        let initial_units = UnitPrefs {
+            mem: settings.mem_unit,
+            net: settings.net_unit,
+        };
+        apps.set_units(initial_units);
+        services.set_units(initial_units);
 
-        // Header bar: tab buttons left, search & menu right.
+        // Header bar.
         let header = adw::HeaderBar::new();
         header.add_css_class("top-bar");
         header.set_show_title(false);
 
-        let tabs_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        tabs_box.add_css_class("tab-strip");
-        let btn_perf = gtk::ToggleButton::with_label("Performance");
-        let btn_apps = gtk::ToggleButton::with_label("Processes");
-        let btn_srv = gtk::ToggleButton::with_label("Services");
-        btn_apps.set_group(Some(&btn_perf));
-        btn_srv.set_group(Some(&btn_perf));
-        btn_perf.set_active(true);
-        for (btn, tab) in [
-            (&btn_perf, Tab::Performance),
-            (&btn_apps, Tab::Processes),
-            (&btn_srv, Tab::Services),
-        ] {
-            btn.add_css_class("tab-btn");
+        let title = gtk::Label::new(Some(APP_NAME));
+        title.add_css_class("app-name");
+        header.pack_start(&title);
+
+        let tab_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        tab_box.add_css_class("tab-strip");
+        let make_tab = |label: &str, group: Option<&gtk::ToggleButton>, tab: Tab| {
+            let b = gtk::ToggleButton::with_label(label);
+            b.add_css_class("tab-btn");
+            if let Some(g) = group {
+                b.set_group(Some(g));
+            }
             let s = sender.clone();
-            btn.connect_toggled(move |b| {
-                if b.is_active() {
+            b.connect_toggled(move |btn| {
+                if btn.is_active() {
                     s.input(Msg::Switch(tab));
                 }
             });
-            tabs_box.append(btn);
-        }
-        let brand = gtk::Label::new(Some(APP_NAME));
-        brand.add_css_class("app-name");
-        brand.set_valign(gtk::Align::Center);
-        header.pack_start(&brand);
-        header.pack_start(&tabs_box);
+            b
+        };
+        let b_perf = make_tab("Performance", None, Tab::Performance);
+        let b_proc = make_tab("Processes", Some(&b_perf), Tab::Processes);
+        let b_svc = make_tab("Services", Some(&b_perf), Tab::Services);
+        b_perf.set_active(true);
+        tab_box.append(&b_perf);
+        tab_box.append(&b_proc);
+        tab_box.append(&b_svc);
+        header.pack_start(&tab_box);
 
         let search_btn = gtk::ToggleButton::new();
         search_btn.set_icon_name("system-search-symbolic");
         search_btn.set_tooltip_text(Some("Search (Ctrl+F)"));
         search_btn.add_css_class("search-btn");
-        search_btn.update_property(&[gtk::accessible::Property::Label("Search")]);
         {
             let s = sender.clone();
-            search_btn.connect_clicked(move |_| s.input(Msg::ToggleSearch));
+            search_btn.connect_toggled(move |_| s.input(Msg::ToggleSearch));
         }
 
         let menu = gio::Menu::new();
-        menu.append(Some("Reload services"), Some("win.reload-services"));
-        menu.append(
+        menu.append(Some("Preferences"), Some("win.preferences"));
+        menu.append(Some("Keyboard shortcuts"), Some("win.shortcuts"));
+        let sec_priv = gio::Menu::new();
+        sec_priv.append(
             Some("Read other users' processes"),
             Some("win.privileged-reads"),
         );
-        menu.append(Some("About Overlook"), Some("win.about"));
-        let menu_btn = gtk::MenuButton::new();
-        menu_btn.set_icon_name("open-menu-symbolic");
-        menu_btn.set_tooltip_text(Some("Menu"));
-        menu_btn.set_menu_model(Some(&menu));
-        menu_btn.update_property(&[gtk::accessible::Property::Label("Menu")]);
+        menu.append_section(None, &sec_priv);
+        let sec_about = gio::Menu::new();
+        sec_about.append(Some("About Overlook"), Some("win.about"));
+        menu.append_section(None, &sec_about);
+
+        let menu_btn = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .menu_model(&menu)
+            .tooltip_text("Menu")
+            .build();
         header.pack_end(&menu_btn);
         header.pack_end(&search_btn);
-
-        // Window actions for the menu.
-        let reload_action = gio::SimpleAction::new("reload-services", None);
-        {
-            let s = sender.clone();
-            reload_action.connect_activate(move |_, _| s.input(Msg::ReloadServices));
-        }
-        window.add_action(&reload_action);
 
         let priv_action = gio::SimpleAction::new_stateful(
             "privileged-reads",
@@ -390,9 +498,9 @@ impl SimpleComponent for App {
         );
         {
             let s = sender.clone();
-            priv_action.connect_change_state(move |_, value| {
-                if let Some(enable) = value.and_then(|v| v.get::<bool>()) {
-                    s.input(Msg::TogglePrivilegedReads(enable));
+            priv_action.connect_change_state(move |_, val| {
+                if let Some(v) = val.and_then(glib::Variant::get::<bool>) {
+                    s.input(Msg::TogglePrivilegedReads(v));
                 }
             });
         }
@@ -404,12 +512,15 @@ impl SimpleComponent for App {
             });
         }
 
-        let about_action = gio::SimpleAction::new("about", None);
-        {
+        let add_win_action = |name: &str, msg: fn() -> Msg| {
+            let act = gio::SimpleAction::new(name, None);
             let s = sender.clone();
-            about_action.connect_activate(move |_, _| s.input(Msg::About));
-        }
-        window.add_action(&about_action);
+            act.connect_activate(move |_, _| s.input(msg()));
+            window.add_action(&act);
+        };
+        add_win_action("preferences", || Msg::Preferences);
+        add_win_action("shortcuts", || Msg::Shortcuts);
+        add_win_action("about", || Msg::About);
 
         // Search bar (Ctrl+F), swaps to the active tab's search field.
         let perf_search = gtk::SearchEntry::new();
@@ -451,11 +562,7 @@ impl SimpleComponent for App {
         stack.set_visible_child_name(Tab::Performance.name());
 
         let mock = actions::use_mock_sampler();
-        let rx = if mock {
-            Sampler::spawn_mock(Duration::from_secs(1))
-        } else {
-            Sampler::spawn(Duration::from_secs(1))
-        };
+        let rx = actions::spawn_sampler(settings.update_interval.duration());
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.append(&header);
@@ -473,71 +580,67 @@ impl SimpleComponent for App {
         toast_overlay.set_child(Some(&content));
         window.set_content(Some(&toast_overlay));
 
-        // Keyboard shortcuts: Ctrl+F search, Escape close, Ctrl+1..3 tabs, F5 reload services.
+        // Keyboard shortcuts.
         let keys = gtk::EventControllerKey::new();
         {
             let s = sender.clone();
             keys.connect_key_pressed(move |_, key, _, mods| {
-                if mods.contains(gdk::ModifierType::CONTROL_MASK) {
-                    match key {
-                        gdk::Key::f | gdk::Key::F => {
-                            s.input(Msg::ToggleSearch);
-                            return glib::Propagation::Stop;
-                        }
-                        gdk::Key::_1 => {
-                            s.input(Msg::Switch(Tab::Performance));
-                            return glib::Propagation::Stop;
-                        }
-                        gdk::Key::_2 => {
-                            s.input(Msg::Switch(Tab::Processes));
-                            return glib::Propagation::Stop;
-                        }
-                        gdk::Key::_3 => {
-                            s.input(Msg::Switch(Tab::Services));
-                            return glib::Propagation::Stop;
-                        }
-                        _ => {}
+                let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+                let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                match key {
+                    gdk::Key::f | gdk::Key::F if ctrl => {
+                        s.input(Msg::ToggleSearch);
+                        glib::Propagation::Stop
                     }
+                    gdk::Key::_1 if ctrl => {
+                        s.input(Msg::Switch(Tab::Performance));
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::_2 if ctrl => {
+                        s.input(Msg::Switch(Tab::Processes));
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::_3 if ctrl => {
+                        s.input(Msg::Switch(Tab::Services));
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::comma if ctrl => {
+                        s.input(Msg::Preferences);
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::q | gdk::Key::Q if ctrl => {
+                        s.input(Msg::Quit);
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::F1 => {
+                        s.input(Msg::Shortcuts);
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::question if ctrl => {
+                        s.input(Msg::Shortcuts);
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Delete => {
+                        s.input(Msg::EndProcess(shift));
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Escape => {
+                        s.input(Msg::CloseSearch);
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::F5 => {
+                        s.input(Msg::ReloadServices);
+                        glib::Propagation::Stop
+                    }
+                    _ => glib::Propagation::Proceed,
                 }
-                if key == gdk::Key::Escape {
-                    s.input(Msg::CloseSearch);
-                    return glib::Propagation::Proceed;
-                }
-                if key == gdk::Key::F5 {
-                    s.input(Msg::ReloadServices);
-                    return glib::Propagation::Stop;
-                }
-                glib::Propagation::Proceed
             });
         }
         window.add_controller(keys);
 
-        let model = Self {
-            rx,
-            history: HistoryStore::default(),
-            last_snapshot: None,
-            services_loaded: false,
-            tab: Tab::Performance,
-            search_open: false,
-            window: window.clone(),
-            toast_overlay,
-            stack,
-            search_revealer,
-            search_stack,
-            search_btn,
-            perf_search,
-            tab_btns: [btn_perf, btn_apps, btn_srv],
-            priv_action,
-            perf,
-            apps,
-            services,
-            screenshot_dir: opts.screenshot_dir.clone(),
-        };
-
-        // Drain the sampler channel on the main loop.
         {
             let s = sender.clone();
-            glib::timeout_add_local(Duration::from_millis(100), move || {
+            glib::timeout_add_local(Duration::from_millis(200), move || {
                 s.input(Msg::Poll);
                 glib::ControlFlow::Continue
             });
@@ -545,57 +648,96 @@ impl SimpleComponent for App {
 
         if opts.screenshot_dir.is_some() {
             let s = sender.clone();
-            let delay = Duration::from_secs(opts.screenshot_after.max(1));
-            glib::timeout_add_local_once(delay, move || {
+            let after = opts.screenshot_after;
+            glib::timeout_add_local_once(Duration::from_secs(after), move || {
                 s.input(Msg::CaptureScreenshots);
             });
         }
 
+        let model = App {
+            rx,
+            history: HistoryStore::default(),
+            last_snapshot: None,
+            services_loaded: false,
+            settings,
+            tab: Tab::Performance,
+            search_open: false,
+            window,
+            toast_overlay,
+            stack,
+            search_revealer,
+            search_stack,
+            search_btn,
+            perf_search,
+            tab_btns: [b_perf, b_proc, b_svc],
+            priv_action,
+            perf,
+            apps,
+            services,
+            screenshot_dir: opts.screenshot_dir,
+            sender,
+        };
         ComponentParts { model, widgets: () }
     }
 
-    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
+    fn update(&mut self, msg: Self::Input, _sender: ComponentSender<Self>) {
         match msg {
             Msg::Poll => {
+                self.perf.apply_width(self.window.width());
                 let mut latest = None;
-                while let Ok(snap) = self.rx.try_recv() {
-                    devices::record(&mut self.history, &snap);
-                    latest = Some(snap);
+                while let Ok(s) = self.rx.try_recv() {
+                    devices::record(&mut self.history, &s);
+                    latest = Some(s);
                 }
-                if let Some(snap) = latest {
-                    self.perf.update(&snap, &self.history);
-                    self.apps.update(&snap.processes);
-                    self.last_snapshot = Some(snap);
+                if let Some(s) = latest {
+                    self.perf.update(&s, &self.history, self.view_opts());
+                    self.apps.update(&s.processes);
+                    self.last_snapshot = Some(s);
                 }
             }
+            Msg::Switch(tab) => self.set_tab(tab),
             Msg::SelectDevice => {
-                if let Some(ref snap) = self.last_snapshot {
-                    self.perf.show_selected(snap, &self.history);
+                if let Some(s) = self.last_snapshot.as_ref() {
+                    self.perf.update(s, &self.history, self.view_opts());
                 }
             }
-            Msg::Switch(tab) => {
-                self.tab = tab;
-                self.stack.set_visible_child_name(tab.name());
-                self.search_stack.set_visible_child_name(tab.name());
-                let idx = match tab {
-                    Tab::Performance => 0,
-                    Tab::Processes => 1,
-                    Tab::Services => 2,
-                };
-                if !self.tab_btns[idx].is_active() {
-                    self.tab_btns[idx].set_active(true);
+            Msg::SetWindow(w) => {
+                self.settings.graph_window = w;
+                self.settings.save();
+                self.perf.set_window(w);
+                self.refresh_views();
+            }
+            Msg::SetTheme(t) => {
+                self.settings.theme = t;
+                self.settings.save();
+                theme::apply(t);
+                self.refresh_views();
+            }
+            Msg::SetInterval(iv) => {
+                if self.settings.update_interval != iv {
+                    self.settings.update_interval = iv;
+                    self.settings.save();
+                    self.rx = actions::spawn_sampler(iv.duration());
+                    self.refresh_views();
                 }
-                if tab == Tab::Services && !self.services_loaded {
-                    self.services_loaded = true;
-                    self.services.reload();
-                }
-                if self.search_open {
-                    self.focus_active_search();
-                }
+            }
+            Msg::SetMemUnit(u) => {
+                self.settings.mem_unit = u;
+                self.settings.save();
+                self.refresh_views();
+            }
+            Msg::SetNetUnit(u) => {
+                self.settings.net_unit = u;
+                self.settings.save();
+                self.refresh_views();
             }
             Msg::ToggleSearch => {
-                let next = !self.search_open;
-                self.set_search_open(next);
+                let want = self.search_btn.is_active();
+                if want == self.search_open {
+                    self.set_search_open(!self.search_open);
+                } else {
+                    self.set_search_open(want);
+                }
             }
             Msg::CloseSearch => {
                 if self.search_open {
@@ -603,42 +745,46 @@ impl SimpleComponent for App {
                 }
             }
             Msg::ReloadServices => {
-                self.services_loaded = true;
-                self.services.reload();
-                self.show_toast("Reloading services");
+                if self.tab == Tab::Services {
+                    self.services.reload();
+                    self.toast("Services reloaded".into());
+                }
             }
             Msg::TogglePrivilegedReads(enable) => {
+                self.priv_action.set_state(&enable.to_variant());
                 self.apps.set_privileged_reads(enable);
-                self.priv_action
-                    .set_state(&actions::privileged_reads_enabled().to_variant());
             }
-            Msg::About => {
-                let about = adw::AboutDialog::builder()
-                    .application_name(APP_NAME)
-                    .version(env!("CARGO_PKG_VERSION"))
-                    .comments("Minimal system monitor for Linux")
-                    .license_type(gtk::License::MitX11)
-                    .build();
-                about.present(Some(&self.window));
+            Msg::EndProcess(force) => {
+                if self.tab == Tab::Processes {
+                    if force {
+                        self.apps.end_selected_kill();
+                    } else {
+                        self.apps.end_selected_term();
+                    }
+                }
             }
-            Msg::CaptureScreenshots => {
-                self.capture_screenshots(sender);
+            Msg::Preferences => {
+                let _ = self.open_preferences();
             }
+            Msg::Shortcuts => {
+                let _ = dialogs::show_shortcuts(&self.window);
+            }
+            Msg::About => self.show_about(),
+            Msg::Quit => self.window.close(),
+            Msg::CaptureScreenshots => self.capture_screenshots(),
         }
     }
 }
 
 fn main() {
     let opts = match parse_args() {
-        Ok(Some(opts)) => opts,
+        Ok(Some(o)) => o,
         Ok(None) => return,
         Err(e) => {
-            eprintln!("Error: {e}");
+            eprintln!("error: {e}");
             std::process::exit(2);
         }
     };
-    let app = RelmApp::new(APP_ID).with_args(vec![std::env::args()
-        .next()
-        .unwrap_or_else(|| "overlook".into())]);
+    let app = RelmApp::new(APP_ID).with_args(vec![APP_NAME.into()]);
     app.run::<App>(opts);
 }

@@ -12,7 +12,8 @@ use tm_core::{ServiceFilter, ServiceInfo, ServiceScope};
 
 use crate::actions;
 use crate::apps::{cmp_opt_dir, describe};
-use crate::format;
+use crate::dialogs;
+use crate::format::{self, UnitPrefs};
 use crate::row::{reconcile, Row, RowKind, ServiceData};
 
 const FILTERS: [(ServiceFilter, &str); 4] = [
@@ -57,12 +58,12 @@ fn unit_file_text(s: &str) -> &'static str {
     }
 }
 
-fn fill(row: &Row, s: &ServiceInfo, system: bool) {
+fn fill(row: &Row, s: &ServiceInfo, system: bool, units: UnitPrefs) {
     let (status, _) = status_text(s);
     let pid = format::opt_pid(s.pid);
     let mem = s
         .mem_bytes
-        .map(format::bytes)
+        .map(|b| format::bytes_with(b, units.mem))
         .unwrap_or_else(|| "–".to_owned());
     row.set_cells([
         &s.name,
@@ -81,6 +82,8 @@ fn fill(row: &Row, s: &ServiceInfo, system: bool) {
         active: s.active_state.clone(),
         sub: s.sub_state.clone(),
         unit_file: s.unit_file_state.clone(),
+        pid: s.pid,
+        mem_bytes: s.mem_bytes,
         system,
         kind: s.kind,
     });
@@ -166,6 +169,7 @@ pub struct ServicesView {
     kind_model: gtk::FilterListModel,
     filter: gtk::CustomFilter,
     tree: gtk::TreeListModel,
+    details_btn: gtk::Button,
     start_btn: gtk::Button,
     stop_btn: gtk::Button,
     restart_btn: gtk::Button,
@@ -177,10 +181,12 @@ pub struct ServicesView {
     expanded_once: Cell<bool>,
     system: RefCell<Vec<ServiceInfo>>,
     user: RefCell<Vec<ServiceInfo>>,
+    units: Cell<UnitPrefs>,
+    window: glib::WeakRef<gtk::Window>,
 }
 
 impl ServicesView {
-    pub fn new(toast: impl Fn(String) + 'static) -> Rc<Self> {
+    pub fn new(window: &impl IsA<gtk::Window>, toast: impl Fn(String) + 'static) -> Rc<Self> {
         let root_store = gio::ListStore::new::<Row>();
         let tree = gtk::TreeListModel::new(root_store.clone(), false, false, |obj| {
             let row = obj.downcast_ref::<Row>()?;
@@ -417,6 +423,9 @@ impl ServicesView {
             chip_buttons.push(b);
         }
 
+        let details_btn = gtk::Button::with_label("Details");
+        details_btn.add_css_class("action");
+        details_btn.set_sensitive(false);
         let start_btn = gtk::Button::with_label("Start");
         let stop_btn = gtk::Button::with_label("Stop");
         let restart_btn = gtk::Button::with_label("Restart");
@@ -442,6 +451,7 @@ impl ServicesView {
         hint.set_visible(false);
         hint.set_tooltip_text(Some("Sample data is being displayed"));
         bar.append(&summary);
+        bar.append(&details_btn);
         bar.append(&start_btn);
         bar.append(&stop_btn);
         bar.append(&restart_btn);
@@ -476,6 +486,7 @@ impl ServicesView {
             kind_model: kind_model.clone(),
             filter,
             tree,
+            details_btn: details_btn.clone(),
             start_btn: start_btn.clone(),
             stop_btn: stop_btn.clone(),
             restart_btn: restart_btn.clone(),
@@ -487,6 +498,12 @@ impl ServicesView {
             expanded_once: Cell::new(false),
             system: RefCell::new(Vec::new()),
             user: RefCell::new(Vec::new()),
+            units: Cell::new(UnitPrefs::default()),
+            window: {
+                let wref = glib::WeakRef::new();
+                wref.set(Some(&window.clone().upcast::<gtk::Window>()));
+                wref
+            },
         });
 
         {
@@ -576,6 +593,59 @@ impl ServicesView {
         }
         {
             let t = Rc::downgrade(&this);
+            details_btn.connect_clicked(move |_| {
+                if let Some(t) = t.upgrade() {
+                    t.show_selected_details();
+                }
+            });
+        }
+        {
+            let action_group = gio::SimpleActionGroup::new();
+            let add_act = |name: &str, f: fn(&Rc<Self>)| {
+                let act = gio::SimpleAction::new(name, None);
+                let weak = Rc::downgrade(&this);
+                act.connect_activate(move |_, _| {
+                    if let Some(t) = weak.upgrade() {
+                        f(&t);
+                    }
+                });
+                action_group.add_action(&act);
+            };
+            add_act("start", |t| t.act(Action::Start));
+            add_act("stop", |t| t.act(Action::Stop));
+            add_act("restart", |t| t.act(Action::Restart));
+            add_act("details", |t| t.show_selected_details());
+            view.insert_action_group("svc", Some(&action_group));
+
+            let menu = gio::Menu::new();
+            menu.append(Some("Start"), Some("svc.start"));
+            menu.append(Some("Stop"), Some("svc.stop"));
+            menu.append(Some("Restart"), Some("svc.restart"));
+            let sec = gio::Menu::new();
+            sec.append(Some("Details"), Some("svc.details"));
+            menu.append_section(None, &sec);
+
+            let popover = gtk::PopoverMenu::from_model(Some(&menu));
+            popover.set_parent(&view);
+            popover.set_has_arrow(false);
+            let pop_destroy = popover.clone();
+            view.connect_destroy(move |_| pop_destroy.unparent());
+
+            let gesture = gtk::GestureClick::new();
+            gesture.set_button(3);
+            let weak = Rc::downgrade(&this);
+            gesture.connect_pressed(move |_, _, x, y| {
+                let Some(t) = weak.upgrade() else { return };
+                if t.selected().is_some() {
+                    popover
+                        .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                    popover.popup();
+                }
+            });
+            view.add_controller(gesture);
+        }
+        {
+            let t = Rc::downgrade(&this);
             refresh_btn.connect_clicked(move |_| {
                 if let Some(t) = t.upgrade() {
                     t.reload();
@@ -614,12 +684,14 @@ impl ServicesView {
 
     fn update_buttons(&self) {
         let Some(row) = self.selected() else {
+            self.details_btn.set_sensitive(false);
             self.start_btn.set_sensitive(false);
             self.stop_btn.set_sensitive(false);
             self.restart_btn.set_sensitive(false);
             self.enable_btn.set_sensitive(false);
             return;
         };
+        self.details_btn.set_sensitive(true);
         let d = row.service();
         let running = d.sub == "running" || d.active == "activating";
         self.start_btn.set_sensitive(!running);
@@ -682,6 +754,22 @@ impl ServicesView {
     }
 
     /// Loads services on a background thread (blocking D-Bus calls).
+    pub fn set_units(self: &Rc<Self>, units: UnitPrefs) {
+        if self.units.replace(units) != units {
+            self.rebuild();
+        }
+    }
+
+    pub fn show_selected_details(&self) {
+        let Some(row) = self.selected() else {
+            return;
+        };
+        let Some(win) = self.window.upgrade() else {
+            return;
+        };
+        dialogs::show_service_details(&win, &row.service(), self.units.get());
+    }
+
     pub fn reload(self: &Rc<Self>) {
         let t = Rc::downgrade(self);
         self.refresh_btn.set_sensitive(false);
@@ -745,7 +833,7 @@ impl ServicesView {
                     .entry(k.clone())
                     .or_insert_with(|| Row::new(&k, RowKind::Item))
                     .clone();
-                fill(&row, s, is_system);
+                fill(&row, s, is_system, self.units.get());
                 desired.push(row);
             }
             reconcile(&child_store, &desired);

@@ -7,13 +7,21 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use tm_core::Snapshot;
 
-use crate::devices::{self, Detail, Device, EngineRow};
+use crate::devices::{self, Detail, Device, DeviceKind, EngineRow, ViewOpts};
 use crate::format;
 use crate::graph::{self, GraphSpec, Rgb, Scale, SharedSpec};
 use crate::history::HistoryStore;
-use crate::theme::space;
+use crate::settings::GraphWindow;
+use crate::theme::{self, space};
 
-type SparkData = Rc<RefCell<(Vec<Option<f64>>, Rgb, Scale)>>;
+type SparkData = Rc<RefCell<(Vec<Option<f64>>, Rgb, Scale, usize)>>;
+
+fn set_accent_class(widget: &impl IsA<gtk::Widget>, kind: DeviceKind) {
+    for cls in theme::ALL_DEVICE_CLASSES {
+        widget.remove_css_class(cls);
+    }
+    widget.add_css_class(theme::device_css_class(kind));
+}
 
 struct Card {
     button: gtk::Button,
@@ -33,9 +41,12 @@ struct GraphView {
 }
 
 impl GraphView {
-    fn new(height: i32) -> Self {
+    fn new(height: i32, primary: bool, window_bar: Option<&gtk::Box>) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, space::XS);
         root.add_css_class("graph-card");
+        if primary {
+            root.add_css_class("primary-graph");
+        }
         root.set_overflow(gtk::Overflow::Hidden);
         let head = gtk::Box::new(gtk::Orientation::Horizontal, space::M);
         head.add_css_class("panel-heading");
@@ -46,6 +57,9 @@ impl GraphView {
         let legend = gtk::Box::new(gtk::Orientation::Horizontal, space::M);
         head.append(&title);
         head.append(&legend);
+        if let Some(bar) = window_bar {
+            head.append(bar);
+        }
         let spec: SharedSpec = Rc::new(RefCell::new(GraphSpec::default()));
         let area = graph::graph_area(spec.clone(), height);
         root.set_hexpand(true);
@@ -86,6 +100,8 @@ impl GraphView {
             spec.series = g.series.clone();
             spec.scale = g.scale;
             spec.y_label = g.y_label;
+            spec.capacity = g.capacity;
+            spec.x_labels = g.x_labels;
         }
         self.area.set_tooltip_text(if all_missing {
             Some("No data available")
@@ -109,266 +125,316 @@ fn hex(c: Rgb) -> String {
 /// the main graph and its facts, followed by full-width supporting panels.
 fn shared_detail_layout(
     title: &gtk::Box,
-    headline: &gtk::Label,
+    headline_box: &gtk::Box,
     main: &gtk::Box,
     facts: &gtk::Box,
     lower: &[&gtk::Box],
-) -> gtk::Grid {
-    let grid = gtk::Grid::new();
-    grid.add_css_class("detail-body");
-    grid.set_column_spacing(space::L as u32);
-    grid.set_row_spacing(space::L as u32);
-    grid.set_hexpand(true);
-    grid.set_vexpand(true);
+) -> gtk::Box {
+    let body = gtk::Box::new(gtk::Orientation::Vertical, space::L);
+    body.add_css_class("detail-body");
 
-    title.set_valign(gtk::Align::Center);
-    headline.set_valign(gtk::Align::Center);
-    grid.attach(title, 0, 0, 1, 1);
-    grid.attach(headline, 1, 0, 1, 1);
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, space::L);
+    head.set_valign(gtk::Align::End);
+    head.append(title);
+    head.append(headline_box);
 
-    for (column, panel) in [main, facts].into_iter().enumerate() {
-        panel.set_valign(gtk::Align::Fill);
-        panel.set_halign(gtk::Align::Fill);
-        panel.set_vexpand(true);
-        grid.attach(panel, column as i32, 1, 1, 1);
+    let top_row = gtk::Box::new(gtk::Orientation::Horizontal, space::L);
+    top_row.set_hexpand(true);
+    main.set_hexpand(true);
+    main.set_valign(gtk::Align::Start);
+    facts.set_valign(gtk::Align::Start);
+    top_row.append(main);
+    top_row.append(facts);
+
+    body.append(&head);
+    body.append(&top_row);
+    for panel in lower {
+        body.append(*panel);
     }
-    for (i, section) in lower.iter().enumerate() {
-        grid.attach(*section, 0, 2 + i as i32, 2, 1);
-    }
-    grid
+    body
 }
 
-fn panel(title: &str, content: &impl IsA<gtk::Widget>) -> gtk::Box {
-    let section = gtk::Box::new(gtk::Orientation::Vertical, space::XS);
-    section.add_css_class("graph-card");
-    section.set_overflow(gtk::Overflow::Hidden);
-    let label = gtk::Label::new(Some(title));
-    label.set_xalign(0.0);
-    label.add_css_class("graph-title");
-    label.add_css_class("panel-heading");
-    section.append(&label);
-    section.append(content);
-    section
+type CoreData = Rc<RefCell<(Vec<Option<f64>>, usize, Rgb)>>;
+type WindowCb = RefCell<Option<Box<dyn Fn(GraphWindow)>>>;
+
+struct CoreTile {
+    data: CoreData,
+    area: gtk::DrawingArea,
 }
 
-fn core_columns(count: usize) -> usize {
-    match count {
-        0..=4 => count.max(1),
-        5..=8 => 4,
-        9..=12 => 6,
-        13..=32 => 8,
-        _ => 16,
-    }
-}
+/// Compact breakpoint: tighten padding and sidebar width on smaller windows.
+const COMPACT_WIDTH: i32 = 1040;
 
 pub struct PerformanceView {
     pub root: gtk::Box,
+    sidebar_scroll: gtk::ScrolledWindow,
     sidebar: gtk::Box,
     cards: RefCell<HashMap<String, Card>>,
     order: RefCell<Vec<String>>,
     selected: RefCell<String>,
-    #[allow(clippy::type_complexity)]
-    on_select: RefCell<Option<Box<dyn Fn(String)>>>,
+    search: RefCell<String>,
+    compact: Cell<bool>,
+    on_select: RefCell<Option<Box<dyn Fn()>>>,
+    on_window: WindowCb,
+    window_btns: [gtk::ToggleButton; 3],
+    updating_window_btns: Cell<bool>,
+
+    detail_body: gtk::Box,
     detail_title: gtk::Label,
     detail_subtitle: gtk::Label,
     detail_headline: gtk::Label,
     main_graph: GraphView,
-    secondary: gtk::Box,
-    secondary_views: RefCell<Vec<GraphView>>,
-    cores_box: gtk::Grid,
-    cores_section: gtk::Box,
-    core_specs: RefCell<Vec<(SharedSpec, gtk::DrawingArea)>>,
-    engines_section: gtk::Box,
+    secondary_box: gtk::Box,
+    secondary_graphs: RefCell<Vec<GraphView>>,
+    cores_panel: gtk::Box,
+    cores_grid: gtk::FlowBox,
+    core_tiles: RefCell<Vec<CoreTile>>,
+    engines_panel: gtk::Box,
     engines_box: gtk::Box,
-    engine_rows: RefCell<Vec<(gtk::Label, gtk::ProgressBar, gtk::Label)>>,
+    engine_rows: RefCell<Vec<(gtk::Label, gtk::Label, gtk::ProgressBar)>>,
     facts: gtk::Box,
     fact_rows: RefCell<Vec<(gtk::Label, gtk::Label)>>,
-    search: RefCell<String>,
-    built: Cell<bool>,
-    compact: Cell<bool>,
-}
-
-fn card_tooltip(d: &Device) -> String {
-    match &d.help {
-        Some(help) => format!(
-            "{}
-{}
-{}",
-            d.title, d.subtitle, help
-        ),
-        None => format!(
-            "{}
-{}",
-            d.title, d.subtitle
-        ),
-    }
 }
 
 impl PerformanceView {
-    pub fn new() -> Rc<Self> {
+    pub fn new(initial_window: GraphWindow) -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root.add_css_class("performance");
 
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, space::XS);
         sidebar.add_css_class("sidebar");
-        sidebar.set_hexpand(false);
-        let scroll = gtk::ScrolledWindow::new();
-        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        scroll.set_child(Some(&sidebar));
-        scroll.set_hexpand(false);
-        scroll.set_vexpand(true);
-        scroll.set_propagate_natural_width(false);
-        scroll.set_min_content_width(288);
-        scroll.set_size_request(288, -1);
-        scroll.add_css_class("sidebar-scroll");
+        let sidebar_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_width(232)
+            .child(&sidebar)
+            .build();
+        sidebar_scroll.add_css_class("sidebar-scroll");
 
-        let detail = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        detail.add_css_class("detail");
-        detail.set_hexpand(true);
-
-        let title_col = gtk::Box::new(gtk::Orientation::Vertical, space::XS);
-        title_col.add_css_class("detail-header");
-        title_col.set_hexpand(true);
         let detail_title = gtk::Label::new(None);
         detail_title.set_xalign(0.0);
-        detail_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         detail_title.add_css_class("detail-title");
         let detail_subtitle = gtk::Label::new(None);
         detail_subtitle.set_xalign(0.0);
         detail_subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
         detail_subtitle.add_css_class("detail-subtitle");
+
+        let title_col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        title_col.set_hexpand(true);
         title_col.append(&detail_title);
         title_col.append(&detail_subtitle);
 
+        let headline_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        headline_dot.add_css_class("headline-dot");
+        headline_dot.set_valign(gtk::Align::Center);
         let detail_headline = gtk::Label::new(None);
         detail_headline.set_xalign(1.0);
         detail_headline.add_css_class("detail-headline");
+        let headline_box = gtk::Box::new(gtk::Orientation::Horizontal, space::S);
+        headline_box.set_valign(gtk::Align::Center);
+        headline_box.append(&headline_dot);
+        headline_box.append(&detail_headline);
 
-        let main_graph = GraphView::new(240);
-        main_graph.area.set_vexpand(true);
+        // Segmented 1m | 5m | 15m graph window control.
+        let window_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        window_group.add_css_class("window-group");
+        window_group.set_valign(gtk::Align::Center);
+        let make_wbtn = |w: GraphWindow, group: Option<&gtk::ToggleButton>| {
+            let b = gtk::ToggleButton::with_label(w.as_str());
+            b.add_css_class("window-btn");
+            if let Some(g) = group {
+                b.set_group(Some(g));
+            }
+            b.set_active(w == initial_window);
+            b.set_tooltip_text(Some(match w {
+                GraphWindow::Min1 => "Show last 1 minute",
+                GraphWindow::Min5 => "Show last 5 minutes",
+                GraphWindow::Min15 => "Show last 15 minutes",
+            }));
+            b
+        };
+        let b1 = make_wbtn(GraphWindow::Min1, None);
+        let b5 = make_wbtn(GraphWindow::Min5, Some(&b1));
+        let b15 = make_wbtn(GraphWindow::Min15, Some(&b1));
+        window_group.append(&b1);
+        window_group.append(&b5);
+        window_group.append(&b15);
 
-        let cores_box = gtk::Grid::new();
-        cores_box.set_column_homogeneous(true);
-        cores_box.set_row_homogeneous(true);
-        cores_box.set_column_spacing(space::S as u32);
-        cores_box.set_row_spacing(space::S as u32);
-        let cores_section = panel("Logical processors", &cores_box);
-        cores_section.set_visible(false);
+        let main_graph = GraphView::new(220, true, Some(&window_group));
 
-        let secondary = gtk::Box::new(gtk::Orientation::Horizontal, space::L);
-        secondary.set_hexpand(true);
-        secondary.set_homogeneous(true);
+        let secondary_box = gtk::Box::new(gtk::Orientation::Horizontal, space::L);
+        secondary_box.set_homogeneous(true);
+        secondary_box.set_visible(false);
 
-        let engines_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let engines_section = panel("Engines", &engines_box);
-        engines_section.set_visible(false);
+        let cores_panel = gtk::Box::new(gtk::Orientation::Vertical, space::S);
+        cores_panel.add_css_class("graph-card");
+        let cores_title = gtk::Label::new(Some("Logical processors"));
+        cores_title.set_xalign(0.0);
+        cores_title.add_css_class("graph-title");
+        let cores_grid = gtk::FlowBox::new();
+        cores_grid.set_selection_mode(gtk::SelectionMode::None);
+        cores_grid.set_homogeneous(true);
+        cores_grid.set_min_children_per_line(4);
+        cores_grid.set_max_children_per_line(8);
+        cores_grid.set_column_spacing(space::S as u32);
+        cores_grid.set_row_spacing(space::S as u32);
+        cores_panel.append(&cores_title);
+        cores_panel.append(&cores_grid);
+        cores_panel.set_visible(false);
+
+        let engines_panel = gtk::Box::new(gtk::Orientation::Vertical, space::S);
+        engines_panel.add_css_class("graph-card");
+        let engines_title = gtk::Label::new(Some("GPU engines"));
+        engines_title.set_xalign(0.0);
+        engines_title.add_css_class("graph-title");
+        let engines_box = gtk::Box::new(gtk::Orientation::Vertical, space::XS);
+        engines_panel.append(&engines_title);
+        engines_panel.append(&engines_box);
+        engines_panel.set_visible(false);
 
         let facts = gtk::Box::new(gtk::Orientation::Vertical, 0);
         facts.add_css_class("facts");
-        facts.set_overflow(gtk::Overflow::Hidden);
-        facts.set_size_request(296, -1);
-        facts.set_hexpand(false);
+        facts.set_width_request(240);
 
-        let detail_inner = shared_detail_layout(
+        let detail_body = shared_detail_layout(
             &title_col,
-            &detail_headline,
+            &headline_box,
             &main_graph.root,
             &facts,
-            &[&cores_section, &secondary, &engines_section],
+            &[&secondary_box, &cores_panel, &engines_panel],
         );
 
-        let detail_scroll = gtk::ScrolledWindow::new();
-        detail_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        detail_scroll.set_child(Some(&detail_inner));
-        detail_scroll.set_hexpand(true);
-        detail_scroll.set_vexpand(true);
-        detail.append(&detail_scroll);
+        let detail_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&detail_body)
+            .build();
+        detail_scroll.add_css_class("detail");
 
-        root.append(&scroll);
-        root.append(&detail);
+        root.append(&sidebar_scroll);
+        root.append(&detail_scroll);
 
-        let this = Rc::new(Self {
+        let view = Rc::new(Self {
             root,
+            sidebar_scroll,
             sidebar,
             cards: RefCell::new(HashMap::new()),
             order: RefCell::new(Vec::new()),
             selected: RefCell::new("cpu".into()),
+            search: RefCell::new(String::new()),
+            compact: Cell::new(false),
             on_select: RefCell::new(None),
+            on_window: RefCell::new(None),
+            window_btns: [b1.clone(), b5.clone(), b15.clone()],
+            updating_window_btns: Cell::new(false),
+            detail_body,
             detail_title,
             detail_subtitle,
             detail_headline,
             main_graph,
-            secondary,
-            secondary_views: RefCell::new(Vec::new()),
-            cores_box,
-            cores_section,
-            core_specs: RefCell::new(Vec::new()),
-            engines_section,
+            secondary_box,
+            secondary_graphs: RefCell::new(Vec::new()),
+            cores_panel,
+            cores_grid,
+            core_tiles: RefCell::new(Vec::new()),
+            engines_panel,
             engines_box,
             engine_rows: RefCell::new(Vec::new()),
             facts,
             fact_rows: RefCell::new(Vec::new()),
-            search: RefCell::new(String::new()),
-            built: Cell::new(false),
-            compact: Cell::new(false),
         });
 
-        let weak = Rc::downgrade(&this);
-        gtk::glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
-            let Some(this) = weak.upgrade() else {
-                return gtk::glib::ControlFlow::Break;
-            };
-            let Some(window) = this.root.root() else {
-                return gtk::glib::ControlFlow::Continue;
-            };
-            let w = window.width();
-            let h = window.height();
-            if w > 0 && h > 0 {
-                let narrow = w < 1100;
-                let short = h < 700;
-                let sidebar_width = if narrow { 232 } else { 288 };
-                if scroll.min_content_width() != sidebar_width {
-                    scroll.set_min_content_width(sidebar_width);
-                    scroll.set_size_request(sidebar_width, -1);
+        for (btn, win) in [
+            (&b1, GraphWindow::Min1),
+            (&b5, GraphWindow::Min5),
+            (&b15, GraphWindow::Min15),
+        ] {
+            let weak = Rc::downgrade(&view);
+            btn.connect_toggled(move |b| {
+                if !b.is_active() {
+                    return;
                 }
-                this.facts
-                    .set_size_request(if narrow { 216 } else { 296 }, -1);
-                let compact = narrow || short;
-                if compact != this.compact.get() {
-                    this.compact.set(compact);
-                    for widget in [
-                        this.root.clone().upcast::<gtk::Widget>(),
-                        detail_inner.clone().upcast(),
-                    ] {
-                        if compact {
-                            widget.add_css_class("compact");
-                        } else {
-                            widget.remove_css_class("compact");
-                        }
+                if let Some(v) = weak.upgrade() {
+                    if v.updating_window_btns.get() {
+                        return;
                     }
-                    let gap = if compact { space::M } else { space::L };
-                    detail_inner.set_column_spacing(gap as u32);
-                    detail_inner.set_row_spacing(gap as u32);
-                    this.secondary
-                        .set_spacing(if compact { space::M } else { space::L });
+                    if let Some(cb) = v.on_window.borrow().as_ref() {
+                        cb(win);
+                    }
                 }
-                this.main_graph
-                    .area
-                    .set_content_height(if short { 176 } else { 240 });
-                for view in this.secondary_views.borrow().iter() {
-                    view.area.set_content_height(if short { 96 } else { 132 });
-                }
-                for (_, area) in this.core_specs.borrow().iter() {
-                    area.set_content_height(if short { 28 } else { 44 });
-                }
-            }
-            gtk::glib::ControlFlow::Continue
-        });
-        this
+            });
+        }
+
+        view
     }
 
-    pub fn set_on_select(&self, f: impl Fn(String) + 'static) {
+    pub fn set_on_select(&self, f: impl Fn() + 'static) {
         *self.on_select.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_on_window_change(&self, f: impl Fn(GraphWindow) + 'static) {
+        *self.on_window.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_window(&self, w: GraphWindow) {
+        let idx = match w {
+            GraphWindow::Min1 => 0,
+            GraphWindow::Min5 => 1,
+            GraphWindow::Min15 => 2,
+        };
+        self.updating_window_btns.set(true);
+        self.window_btns[idx].set_active(true);
+        self.updating_window_btns.set(false);
+    }
+
+    /// Switches spacing and sidebar width between regular and compact layouts.
+    pub fn set_compact(&self, compact: bool) {
+        if self.compact.replace(compact) == compact {
+            return;
+        }
+        if compact {
+            self.root.add_css_class("compact");
+            self.detail_body.add_css_class("compact");
+            self.detail_body.set_spacing(space::M);
+            self.sidebar_scroll.set_min_content_width(196);
+            self.facts.set_width_request(212);
+            self.cores_grid.set_min_children_per_line(3);
+            self.cores_grid.set_max_children_per_line(6);
+        } else {
+            self.root.remove_css_class("compact");
+            self.detail_body.remove_css_class("compact");
+            self.detail_body.set_spacing(space::L);
+            self.sidebar_scroll.set_min_content_width(232);
+            self.facts.set_width_request(240);
+            self.cores_grid.set_min_children_per_line(4);
+            self.cores_grid.set_max_children_per_line(8);
+        }
+    }
+
+    pub fn apply_width(&self, width: i32) {
+        if width > 0 {
+            self.set_compact(width < COMPACT_WIDTH);
+        }
+    }
+
+    pub fn set_search(&self, query: &str) {
+        *self.search.borrow_mut() = query.trim().to_lowercase();
+        self.apply_search();
+    }
+
+    fn apply_search(&self) {
+        let q = self.search.borrow();
+        let cards = self.cards.borrow();
+        for card in cards.values() {
+            let show = q.is_empty()
+                || card.title.text().to_lowercase().contains(&*q)
+                || card.subtitle.text().to_lowercase().contains(&*q);
+            card.button.set_visible(show);
+        }
+    }
+
+    pub fn selected(&self) -> String {
+        self.selected.borrow().clone()
     }
 
     pub fn select(&self, id: &str) {
@@ -382,71 +448,70 @@ impl PerformanceView {
         }
     }
 
-    pub fn selected(&self) -> String {
-        self.selected.borrow().clone()
-    }
-
-    pub fn set_search(&self, text: &str) {
-        *self.search.borrow_mut() = text.to_lowercase();
-        self.apply_search();
-    }
-
-    fn apply_search(&self) {
-        let needle = self.search.borrow().clone();
-        for card in self.cards.borrow().values() {
-            let hay = format!("{} {}", card.title.text(), card.subtitle.text()).to_lowercase();
-            card.button
-                .set_visible(needle.is_empty() || hay.contains(&needle));
+    pub fn update(self: &Rc<Self>, snap: &Snapshot, history: &HistoryStore, opts: ViewOpts) {
+        let list = devices::devices(snap, history, opts);
+        self.sync_cards(&list);
+        let sel = self.selected();
+        let det = devices::detail(snap, history, &sel, opts).or_else(|| {
+            list.first().and_then(|first| {
+                self.select(&first.id);
+                devices::detail(snap, history, &first.id, opts)
+            })
+        });
+        if let Some(d) = det {
+            self.render_detail(&d);
         }
     }
 
     fn make_card(self: &Rc<Self>, d: &Device) -> Card {
-        let button = gtk::Button::new();
-        button.add_css_class("device-card");
-        button.set_overflow(gtk::Overflow::Hidden);
-        button.set_has_frame(false);
-        button.set_hexpand(false);
-        button.set_tooltip_text(Some(&card_tooltip(d)));
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, space::S);
-        let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        text.set_hexpand(true);
-        text.set_valign(gtk::Align::Center);
         let title = gtk::Label::new(Some(&d.title));
         title.set_xalign(0.0);
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        title.set_width_chars(8);
-        title.set_hexpand(true);
         title.add_css_class("card-title");
+
         let subtitle = gtk::Label::new(Some(&d.subtitle));
         subtitle.set_xalign(0.0);
         subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        subtitle.set_width_chars(8);
-        subtitle.set_hexpand(true);
         subtitle.add_css_class("card-subtitle");
+
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_hexpand(true);
         text.append(&title);
         text.append(&subtitle);
-        let right = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        right.set_valign(gtk::Align::Center);
+
         let value = gtk::Label::new(Some(&d.value));
         value.set_xalign(1.0);
         value.add_css_class("card-value");
-        let spark_data: SparkData =
-            Rc::new(RefCell::new((d.spark.clone(), d.color, d.spark_scale)));
+
+        let spark_data: SparkData = Rc::new(RefCell::new((
+            d.spark.clone(),
+            d.color,
+            d.spark_scale,
+            d.spark_capacity,
+        )));
         let spark = graph::sparkline(spark_data.clone());
         spark.set_halign(gtk::Align::End);
+
+        let right = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        right.set_valign(gtk::Align::Center);
         right.append(&value);
         right.append(&spark);
+
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, space::S);
         row.append(&text);
         row.append(&right);
-        button.set_child(Some(&row));
 
+        let button = gtk::Button::builder().child(&row).build();
+        button.add_css_class("device-card");
+        button.add_css_class(theme::device_css_class(d.kind));
+        button.set_tooltip_text(Some(&card_tooltip(d)));
         let id = d.id.clone();
-        let this = Rc::downgrade(self);
+        let weak = Rc::downgrade(self);
         button.connect_clicked(move |_| {
-            if let Some(this) = this.upgrade() {
-                this.select(&id);
-                if let Some(cb) = this.on_select.borrow().as_ref() {
-                    cb(id.clone());
+            if let Some(v) = weak.upgrade() {
+                v.select(&id);
+                if let Some(cb) = v.on_select.borrow().as_ref() {
+                    cb();
                 }
             }
         });
@@ -483,11 +548,13 @@ impl PerformanceView {
                 card.subtitle.set_label(&d.subtitle);
                 card.value.set_label(&d.value);
                 card.button.set_tooltip_text(Some(&card_tooltip(d)));
+                set_accent_class(&card.button, d.kind);
                 {
                     let mut s = card.spark_data.borrow_mut();
                     s.0 = d.spark.clone();
                     s.1 = d.color;
                     s.2 = d.spark_scale;
+                    s.3 = d.spark_capacity;
                 }
                 card.spark.queue_draw();
             }
@@ -535,166 +602,138 @@ impl PerformanceView {
         }
     }
 
+    fn render_detail(&self, d: &Detail) {
+        set_accent_class(&self.detail_body, d.kind);
+        self.detail_title.set_label(&d.title);
+        self.detail_subtitle.set_label(&d.subtitle);
+        self.detail_subtitle.set_tooltip_text(Some(&d.subtitle));
+        self.detail_headline.set_label(&d.headline);
+        self.main_graph.update(&d.main);
+
+        {
+            let mut sec = self.secondary_graphs.borrow_mut();
+            if sec.len() != d.secondary.len() {
+                while let Some(child) = self.secondary_box.first_child() {
+                    self.secondary_box.remove(&child);
+                }
+                sec.clear();
+                for _ in &d.secondary {
+                    let gv = GraphView::new(160, false, None);
+                    self.secondary_box.append(&gv.root);
+                    sec.push(gv);
+                }
+            }
+            for (gv, g) in sec.iter().zip(&d.secondary) {
+                gv.update(g);
+            }
+            self.secondary_box.set_visible(!d.secondary.is_empty());
+        }
+
+        if d.cores.is_empty() {
+            self.cores_panel.set_visible(false);
+        } else {
+            self.cores_panel.set_visible(true);
+            let mut tiles = self.core_tiles.borrow_mut();
+            if tiles.len() != d.cores.len() {
+                while let Some(child) = self.cores_grid.first_child() {
+                    self.cores_grid.remove(&child);
+                }
+                tiles.clear();
+                for i in 0..d.cores.len() {
+                    let data = Rc::new(RefCell::new((
+                        Vec::<Option<f64>>::new(),
+                        d.core_capacity,
+                        d.core_color,
+                    )));
+                    let area = gtk::DrawingArea::new();
+                    area.set_content_height(36);
+                    area.set_hexpand(true);
+                    area.add_css_class("core-graph");
+                    let dc = data.clone();
+                    area.set_draw_func(move |_, cr, w, h| {
+                        let d = dc.borrow();
+                        let (w, h) = (f64::from(w), f64::from(h));
+                        let _ = cr.save();
+                        graph::clip_core(cr, w, h);
+                        graph::draw_spark(cr, w, h, &d.0, d.2, Scale::Fixed(100.0), d.1);
+                        let _ = cr.restore();
+                    });
+                    let lbl = gtk::Label::new(Some(&format!("Core {i}")));
+                    lbl.set_xalign(0.0);
+                    lbl.add_css_class("core-label");
+                    let cell = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                    cell.add_css_class("core-tile");
+                    cell.append(&lbl);
+                    cell.append(&area);
+                    self.cores_grid.append(&cell);
+                    tiles.push(CoreTile { data, area });
+                }
+            }
+            for (tile, values) in tiles.iter().zip(&d.cores) {
+                let mut data = tile.data.borrow_mut();
+                data.0 = values.clone();
+                data.1 = d.core_capacity;
+                data.2 = d.core_color;
+                drop(data);
+                tile.area.queue_draw();
+            }
+        }
+
+        self.sync_engines(&d.engines);
+        self.sync_facts(&d.facts);
+    }
+
     fn sync_engines(&self, engines: &[EngineRow]) {
+        if engines.is_empty() {
+            self.engines_panel.set_visible(false);
+            return;
+        }
+        self.engines_panel.set_visible(true);
         let mut rows = self.engine_rows.borrow_mut();
         if rows.len() != engines.len() {
             while let Some(child) = self.engines_box.first_child() {
                 self.engines_box.remove(&child);
             }
             rows.clear();
-            for (i, _) in engines.iter().enumerate() {
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, space::M);
-                row.add_css_class("fact-row");
-                if i == 0 {
-                    row.add_css_class("first");
-                }
-                let label = gtk::Label::new(None);
-                label.set_xalign(0.0);
-                label.set_size_request(104, -1);
-                label.add_css_class("fact-label");
+            for _ in engines {
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, space::M);
+                line.set_valign(gtk::Align::Center);
+                let name = gtk::Label::new(None);
+                name.set_xalign(0.0);
+                name.set_width_chars(14);
+                name.add_css_class("fact-label");
                 let bar = gtk::ProgressBar::new();
                 bar.set_hexpand(true);
                 bar.set_valign(gtk::Align::Center);
                 bar.add_css_class("engine-bar");
                 let pct = gtk::Label::new(None);
                 pct.set_xalign(1.0);
-                pct.set_size_request(52, -1);
+                pct.set_width_chars(6);
                 pct.add_css_class("fact-value");
-                row.append(&label);
-                row.append(&bar);
-                row.append(&pct);
-                self.engines_box.append(&row);
-                rows.push((label, bar, pct));
+                line.append(&name);
+                line.append(&bar);
+                line.append(&pct);
+                self.engines_box.append(&line);
+                rows.push((name, pct, bar));
             }
         }
-        self.engines_section.set_visible(!engines.is_empty());
-        for ((label, bar, pct), e) in rows.iter().zip(engines) {
-            label.set_label(&e.label);
-            bar.set_fraction((f64::from(e.pct) / 100.0).clamp(0.0, 1.0));
-            pct.set_label(&format::percent_detail(e.pct));
+        for ((name, pct, bar), e) in rows.iter().zip(engines) {
+            name.set_label(&e.label);
+            let clamped = e.pct.clamp(0.0, 100.0);
+            pct.set_label(&format::percent_detail(clamped));
+            bar.set_fraction(f64::from(clamped) / 100.0);
         }
     }
 
-    fn sync_secondary(&self, graphs: &[devices::Graph]) {
-        let mut views = self.secondary_views.borrow_mut();
-        if views.len() != graphs.len() {
-            while let Some(child) = self.secondary.first_child() {
-                self.secondary.remove(&child);
-            }
-            views.clear();
-            for _ in graphs {
-                let g = GraphView::new(if self.compact.get() { 96 } else { 132 });
-                self.secondary.append(&g.root);
-                views.push(g);
-            }
-        }
-        self.secondary.set_visible(!graphs.is_empty());
-        for (v, g) in views.iter().zip(graphs) {
-            v.update(g);
-        }
-    }
-
-    fn sync_cores(&self, cores: &[Vec<Option<f64>>]) {
-        let mut specs = self.core_specs.borrow_mut();
-        if specs.len() != cores.len() {
-            while let Some(child) = self.cores_box.first_child() {
-                self.cores_box.remove(&child);
-            }
-            specs.clear();
-            let cols = core_columns(cores.len());
-            for i in 0..cores.len() {
-                let cell = gtk::Box::new(gtk::Orientation::Vertical, space::XS);
-                cell.add_css_class("core-tile");
-                cell.set_hexpand(true);
-                let label = gtk::Label::new(Some(&format!("CPU {i}")));
-                label.set_xalign(0.0);
-                label.add_css_class("core-label");
-                let spec: SharedSpec = Rc::new(RefCell::new(GraphSpec::default()));
-                let area = gtk::DrawingArea::new();
-                area.set_content_height(if self.compact.get() { 28 } else { 44 });
-                area.set_hexpand(true);
-                let s2 = spec.clone();
-                area.set_draw_func(move |_, cr, w, h| {
-                    let _ = cr.save();
-                    graph::clip_core(cr, f64::from(w), f64::from(h));
-                    let spec = s2.borrow();
-                    if let Some(series) = spec.series.first() {
-                        graph::draw_spark(
-                            cr,
-                            f64::from(w),
-                            f64::from(h),
-                            &series.values,
-                            series.color,
-                            spec.scale,
-                        );
-                    }
-                    let _ = cr.restore();
-                });
-                area.add_css_class("core-graph");
-                area.set_overflow(gtk::Overflow::Hidden);
-                cell.append(&label);
-                cell.append(&area);
-                self.cores_box
-                    .attach(&cell, (i % cols) as i32, (i / cols) as i32, 1, 1);
-                specs.push((spec, area));
-            }
-        }
-        self.cores_section.set_visible(!cores.is_empty());
-        for ((spec, area), values) in specs.iter().zip(cores) {
-            let mut s = spec.borrow_mut();
-            s.series = vec![graph::Series {
-                label: String::new(),
-                color: graph::BLUE,
-                values: values.clone(),
-                fill: true,
-            }];
-            s.scale = Scale::Fixed(100.0);
-            drop(s);
-            area.queue_draw();
-        }
-    }
-
-    fn show_detail(&self, d: &Detail) {
-        self.detail_title.set_label(&d.title);
-        self.detail_subtitle.set_label(&d.subtitle);
-        self.detail_subtitle.set_tooltip_text(Some(&d.subtitle));
-        self.detail_title.set_tooltip_text(Some(&d.title));
-        self.detail_headline.set_label(&d.headline);
-        self.main_graph.update(&d.main);
-        self.sync_secondary(&d.secondary);
-        self.sync_cores(&d.cores);
-        self.sync_engines(&d.engines);
-        self.sync_facts(&d.facts);
-    }
-
-    /// Re-renders only the detail pane for the currently selected device.
-    pub fn show_selected(&self, snapshot: &Snapshot, history: &HistoryStore) {
-        let sel = self.selected();
-        let detail = devices::detail(snapshot, history, &sel)
-            .or_else(|| devices::detail(snapshot, history, &snapshot.cpu.id));
-        if let Some(d) = detail {
-            self.show_detail(&d);
-        }
-    }
-
-    pub fn update(self: &Rc<Self>, snapshot: &Snapshot, history: &HistoryStore) {
-        let list = devices::devices(snapshot, history);
-        self.sync_cards(&list);
-        self.show_selected(snapshot, history);
-        self.built.set(true);
+    /// IDs of currently listed devices (used for screenshot automation).
+    pub fn device_ids(&self) -> Vec<String> {
+        self.order.borrow().clone()
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn logical_processor_grid_keeps_rows_balanced() {
-        assert_eq!(core_columns(1), 1);
-        assert_eq!(core_columns(8), 4);
-        assert_eq!(core_columns(12), 6);
-        assert_eq!(core_columns(16), 8);
-        assert_eq!(core_columns(0), 1);
+fn card_tooltip(d: &Device) -> String {
+    match &d.help {
+        Some(h) => format!("{} — {h}", d.title),
+        None => format!("{} — {}", d.title, d.subtitle),
     }
 }

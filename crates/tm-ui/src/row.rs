@@ -24,6 +24,8 @@ pub struct ProcData {
     pub pid: Option<i32>,
     /// All PIDs belonging to this row (a group holds all its member PIDs).
     pub pids: Vec<i32>,
+    pub user: Option<String>,
+    pub cmdline: String,
     pub cpu: Option<f64>,
     pub mem: u64,
     pub swap: u64,
@@ -40,6 +42,8 @@ pub struct ServiceData {
     pub active: String,
     pub sub: String,
     pub unit_file: String,
+    pub pid: Option<i32>,
+    pub mem_bytes: Option<u64>,
     pub system: bool,
     pub kind: tm_core::UnitKind,
 }
@@ -67,6 +71,8 @@ mod imp {
         pub c6: RefCell<String>,
         #[property(get, set)]
         pub c7: RefCell<String>,
+        #[property(get, set)]
+        pub c8: RefCell<String>,
         #[property(get, set)]
         pub state: RefCell<String>,
 
@@ -108,6 +114,12 @@ impl Row {
     }
 
     pub fn set_cells(&self, cells: [&str; 8]) {
+        self.set_cells_9([
+            cells[0], cells[1], cells[2], cells[3], cells[4], cells[5], cells[6], cells[7], "",
+        ]);
+    }
+
+    pub fn set_cells_9(&self, cells: [&str; 9]) {
         if self.c0() != cells[0] {
             self.set_c0(cells[0]);
         }
@@ -131,6 +143,9 @@ impl Row {
         }
         if self.c7() != cells[7] {
             self.set_c7(cells[7]);
+        }
+        if self.c8() != cells[8] {
+            self.set_c8(cells[8]);
         }
     }
 

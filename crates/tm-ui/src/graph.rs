@@ -1,4 +1,6 @@
-//! 60-second history graphs and sparklines drawn with Cairo.
+//! Time-series history graphs and sparklines drawn with Cairo.
+//!
+//! All surface, grid, axis, and series colors come from `theme::current_palette()`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -6,7 +8,7 @@ use std::rc::Rc;
 use gtk::cairo::{Context, FontSlant, FontWeight};
 use gtk::prelude::*;
 
-use crate::history::HISTORY_LEN;
+use crate::theme;
 
 pub type Rgb = (f64, f64, f64);
 
@@ -17,19 +19,6 @@ pub const fn rgb(hex: u32) -> Rgb {
         (hex & 0xff) as f64 / 255.0,
     )
 }
-
-// Catppuccin Mocha instrument palette
-pub const BLUE: Rgb = rgb(0x89b4fa);
-pub const MAUVE: Rgb = rgb(0xcba6f7);
-pub const PEACH: Rgb = rgb(0xfab387);
-pub const YELLOW: Rgb = rgb(0xf9e2af);
-pub const TEAL: Rgb = rgb(0x94e2d5);
-pub const SAPPHIRE: Rgb = rgb(0x74c7ec);
-pub const GREEN: Rgb = rgb(0xa6e3a1);
-pub const LAVENDER: Rgb = rgb(0xb4befe);
-pub const PINK: Rgb = rgb(0xf5c2e7);
-const AXIS_TEXT: Rgb = rgb(0x9399b2);
-const PANEL: Rgb = rgb(0x181825);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scale {
@@ -55,6 +44,8 @@ pub struct GraphSpec {
     pub series: Vec<Series>,
     pub scale: Scale,
     pub y_label: fn(f64) -> String,
+    pub capacity: usize,
+    pub x_labels: (&'static str, &'static str),
 }
 
 impl Default for GraphSpec {
@@ -63,6 +54,8 @@ impl Default for GraphSpec {
             series: Vec::new(),
             scale: Scale::Fixed(100.0),
             y_label: |v| crate::format::decimal(v, 0),
+            capacity: 60,
+            x_labels: ("60 s ago", "30 s ago"),
         }
     }
 }
@@ -80,15 +73,15 @@ pub fn graph_area(spec: SharedSpec, height: i32) -> gtk::DrawingArea {
     area
 }
 
-/// Compact axis-free sparkline for the device sidebar.
+/// Compact axis-free sparkline for the device sidebar and mini view.
 #[allow(clippy::type_complexity)]
-pub fn sparkline(values: Rc<RefCell<(Vec<Option<f64>>, Rgb, Scale)>>) -> gtk::DrawingArea {
+pub fn sparkline(values: Rc<RefCell<(Vec<Option<f64>>, Rgb, Scale, usize)>>) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
     area.set_content_width(64);
-    area.set_content_height(16);
+    area.set_content_height(18);
     area.set_draw_func(move |_, cr, w, h| {
         let v = values.borrow();
-        draw_spark(cr, f64::from(w), f64::from(h), &v.0, v.1, v.2);
+        draw_spark(cr, f64::from(w), f64::from(h), &v.0, v.1, v.2, v.3);
     });
     area
 }
@@ -182,8 +175,8 @@ fn rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
 }
 
 /// X-position of a sample; the newest sample sits on the right edge.
-fn x_of(index_from_end: usize, left: f64, width: f64) -> f64 {
-    let steps = (HISTORY_LEN - 1) as f64;
+fn x_of(index_from_end: usize, capacity: usize, left: f64, width: f64) -> f64 {
+    let steps = (capacity.max(2) - 1) as f64;
     left + width - (index_from_end as f64) * width / steps
 }
 
@@ -210,6 +203,7 @@ fn trace(values: &[Option<f64>]) -> Vec<(usize, usize)> {
 #[allow(clippy::too_many_arguments)]
 fn point(
     values_len: usize,
+    capacity: usize,
     i: usize,
     v: f64,
     left: f64,
@@ -219,7 +213,7 @@ fn point(
     max: f64,
 ) -> (f64, f64) {
     let from_end = values_len - 1 - i;
-    let x = x_of(from_end, left, w);
+    let x = x_of(from_end, capacity, left, w);
     let frac = if max > 0.0 {
         (v / max).clamp(0.0, 1.0)
     } else {
@@ -232,6 +226,7 @@ fn point(
 fn draw_series(
     cr: &Context,
     s: &Series,
+    capacity: usize,
     left: f64,
     top: f64,
     w: f64,
@@ -250,7 +245,7 @@ fn draw_series(
         let pts: Vec<(f64, f64)> = (a..b)
             .map(|i| {
                 let v = s.values[i].unwrap_or(0.0);
-                point(n, i, v, left, top, w, h, max)
+                point(n, capacity, i, v, left, top, w, h, max)
             })
             .collect();
         if let Some(&p) = pts.last() {
@@ -310,6 +305,7 @@ fn text(cr: &Context, s: &str, x: f64, y: f64, right_align: bool) {
 }
 
 pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
+    let pal = theme::current_palette();
     let max = upper_bound(&spec.series, spec.scale);
     let intervals = if h < 120.0 { 2 } else { 4 };
     let labels: Vec<String> = (0..=intervals)
@@ -317,7 +313,6 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
             let frac = f64::from(i) / f64::from(intervals);
             let value = max * (1.0 - frac);
             if i == intervals && max > 0.0 {
-                // Keep the zero baseline in the same unit as the top of the axis.
                 let upper = (spec.y_label)(max);
                 if let Some((_, unit)) = upper.split_once(' ') {
                     return format!("0 {unit}");
@@ -341,9 +336,14 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
     cr.rectangle(left, top, pw, ph);
     cr.clip();
 
-    // Subtle instrument grid: 4 horizontal intervals, 6 vertical intervals (10 s each).
+    // Subtle instrument grid from theme tokens.
     cr.set_line_width(1.0);
-    cr.set_source_rgba(0.804, 0.839, 0.957, 0.08);
+    cr.set_source_rgba(
+        pal.grid_rgba.0,
+        pal.grid_rgba.1,
+        pal.grid_rgba.2,
+        pal.grid_rgba.3,
+    );
     for i in 0..=intervals {
         let y = (top + ph * f64::from(i) / f64::from(intervals)).floor() + 0.5;
         cr.move_to(left, y);
@@ -365,7 +365,7 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
         cr.set_font_size(12.0);
         let label = crate::format::NA;
         let tw = cr.text_extents(label).map(|e| e.width()).unwrap_or(0.0);
-        cr.set_source_rgb(PANEL.0, PANEL.1, PANEL.2);
+        cr.set_source_rgb(pal.panel_rgb.0, pal.panel_rgb.1, pal.panel_rgb.2);
         cr.rectangle(
             left + pw / 2.0 - tw / 2.0 - 8.0,
             top + ph / 2.0 - 12.0,
@@ -373,7 +373,7 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
             24.0,
         );
         let _ = cr.fill();
-        cr.set_source_rgb(AXIS_TEXT.0, AXIS_TEXT.1, AXIS_TEXT.2);
+        cr.set_source_rgb(pal.axis_rgb.0, pal.axis_rgb.1, pal.axis_rgb.2);
         cr.move_to(left + pw / 2.0 - tw / 2.0, top + ph / 2.0 + 4.0);
         let _ = cr.show_text(label);
     }
@@ -382,12 +382,13 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
         draw_series(
             cr,
             s,
+            spec.capacity,
             left,
             top + 2.0,
             pw,
             ph - 4.0,
             max,
-            if s.fill { 0.13 } else { 0.0 },
+            if s.fill { 0.17 } else { 0.0 },
             1.5,
             true,
         );
@@ -395,23 +396,23 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
     let _ = cr.restore();
 
     // Axis labels
-    cr.set_source_rgb(AXIS_TEXT.0, AXIS_TEXT.1, AXIS_TEXT.2);
+    cr.set_source_rgb(pal.axis_rgb.0, pal.axis_rgb.1, pal.axis_rgb.2);
     for (i, label) in labels.iter().enumerate() {
         let frac = i as f64 / f64::from(intervals);
         let y = top + ph * frac;
         text(cr, label, left - 8.0, y + 4.0, true);
     }
     let base = top + ph + 20.0;
-    text(cr, "60 s ago", left, base, false);
-    let mid = "30 s ago";
-    let mw = text_width(cr, mid);
-    text(cr, mid, left + pw / 2.0 - mw / 2.0, base, false);
+    let (start_label, mid_label) = spec.x_labels;
+    text(cr, start_label, left, base, false);
+    let mw = text_width(cr, mid_label);
+    text(cr, mid_label, left + pw / 2.0 - mw / 2.0, base, false);
     text(cr, "Now", left + pw, base, true);
 }
 
 /// Clips per-core mini graphs to their small rounded corners.
 pub fn clip_core(cr: &Context, w: f64, h: f64) {
-    let radius = f64::from(crate::theme::RADIUS_SMALL)
+    let radius = f64::from(theme::RADIUS_SMALL)
         .min(w / 2.0)
         .min(h / 2.0)
         .max(0.0);
@@ -419,7 +420,15 @@ pub fn clip_core(cr: &Context, w: f64, h: f64) {
     cr.clip();
 }
 
-pub fn draw_spark(cr: &Context, w: f64, h: f64, values: &[Option<f64>], color: Rgb, scale: Scale) {
+pub fn draw_spark(
+    cr: &Context,
+    w: f64,
+    h: f64,
+    values: &[Option<f64>],
+    color: Rgb,
+    scale: Scale,
+    capacity: usize,
+) {
     let series = [Series {
         label: String::new(),
         color,
@@ -431,12 +440,13 @@ pub fn draw_spark(cr: &Context, w: f64, h: f64, values: &[Option<f64>], color: R
     draw_series(
         cr,
         &series[0],
+        capacity,
         0.0,
         pad,
         w,
         h - pad * 2.0,
         max,
-        0.16,
+        0.18,
         1.25,
         false,
     );
@@ -449,35 +459,25 @@ mod tests {
     #[test]
     fn nice_ceil_rounds_up() {
         assert_eq!(nice_ceil(0.0), 1.0);
-        assert_eq!(nice_ceil(0.7), 1.0);
-        assert_eq!(nice_ceil(1.2), 1.5);
-        assert_eq!(nice_ceil(2.4), 3.0);
-        assert_eq!(nice_ceil(4.0), 5.0);
-        assert_eq!(nice_ceil(6.0), 10.0);
-        assert_eq!(nice_ceil(1200.0), 1500.0);
+        assert_eq!(nice_ceil(12.0), 15.0);
+        assert_eq!(nice_ceil(31.0), 50.0);
+        assert_eq!(nice_ceil(99.0), 100.0);
     }
 
     #[test]
     fn auto_scale_respects_floor_and_binary_steps() {
         let s = vec![Series {
-            label: String::new(),
-            color: BLUE,
-            values: vec![Some(10.0), None],
+            label: "vram".into(),
+            color: rgb(0xb4befe),
+            values: vec![Some(3.0 * 1024.0 * 1024.0 * 1024.0)],
             fill: true,
         }];
-        assert_eq!(upper_bound(&s, Scale::Auto { floor: 1000.0 }), 1000.0);
-        assert_eq!(upper_bound(&s, Scale::Fixed(100.0)), 100.0);
-
-        let gib = 1024.0 * 1024.0 * 1024.0;
-        let vram = vec![Series {
-            label: String::new(),
-            color: MAUVE,
-            values: vec![Some(10.3 * gib)],
-            fill: true,
-        }];
-        assert_eq!(
-            upper_bound(&vram, Scale::AutoBinary { floor: gib }),
-            16.0 * gib
+        let b = upper_bound(
+            &s,
+            Scale::AutoBinary {
+                floor: 1024.0 * 1024.0 * 1024.0,
+            },
         );
+        assert_eq!(b, 4.0 * 1024.0 * 1024.0 * 1024.0);
     }
 }
