@@ -256,3 +256,107 @@ fn set_nice_lowers_priority_and_validates_inputs() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn metadata_cache_invalidates_on_pid_reuse_with_new_starttime() {
+    let root = std::env::temp_dir().join(format!("overlook-cache-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let pdir = root.join("proc/7001");
+    fs::create_dir_all(&pdir).unwrap();
+    fs::write(root.join("proc/stat"), "cpu  100 0 50 850 0 0 0 0 0 0\n").unwrap();
+    fs::write(
+        root.join("proc/meminfo"),
+        "MemTotal:       16384000 kB\nMemAvailable:   12000000 kB\n",
+    )
+    .unwrap();
+    fs::write(
+        pdir.join("stat"),
+        "7001 (first-app) S 1 7001 7001 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 1 0 100 0 100",
+    )
+    .unwrap();
+    fs::write(
+        pdir.join("status"),
+        "Name:\tfirst-app\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t4096 kB\n",
+    )
+    .unwrap();
+    fs::write(pdir.join("cmdline"), "/usr/bin/first-app\0--old\0").unwrap();
+    fs::write(
+        pdir.join("cgroup"),
+        "0::/user.slice/app.slice/app-gnome-org.example.first-111.scope\n",
+    )
+    .unwrap();
+
+    let mut c = Collector::with_root(SysRoot::from_root(&root));
+    let s1 = c.sample();
+    let p1 = s1.processes.iter().find(|p| p.pid == 7001).unwrap();
+    assert_eq!(p1.cmdline, "/usr/bin/first-app --old");
+    assert_eq!(p1.app_id.as_deref(), Some("org.example.first"));
+
+    // PID 7001 reused with a new starttime (200 instead of 100)
+    fs::write(
+        pdir.join("stat"),
+        "7001 (second-app) S 1 7001 7001 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 1 0 200 0 100",
+    )
+    .unwrap();
+    fs::write(pdir.join("cmdline"), "/usr/bin/second-app\0--new\0").unwrap();
+    fs::write(
+        pdir.join("cgroup"),
+        "0::/user.slice/app.slice/app-gnome-org.example.second-222.scope\n",
+    )
+    .unwrap();
+
+    let s2 = c.sample();
+    let p2 = s2.processes.iter().find(|p| p.pid == 7001).unwrap();
+    assert_eq!(p2.cmdline, "/usr/bin/second-app --new");
+    assert_eq!(p2.app_id.as_deref(), Some("org.example.second"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn drm_fast_path_reads_only_dev_dri_descriptors() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!("overlook-dri-fd-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let pdir = root.join("proc/7002");
+    fs::create_dir_all(pdir.join("fd")).unwrap();
+    fs::create_dir_all(pdir.join("fdinfo")).unwrap();
+    fs::write(root.join("proc/stat"), "cpu  100 0 50 850 0 0 0 0 0 0\n").unwrap();
+    fs::write(
+        root.join("proc/meminfo"),
+        "MemTotal:       16384000 kB\nMemAvailable:   12000000 kB\n",
+    )
+    .unwrap();
+    fs::write(
+        pdir.join("stat"),
+        "7002 (gpu-app) S 1 7002 7002 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 1 0 100 0 100",
+    )
+    .unwrap();
+    fs::write(
+        pdir.join("status"),
+        "Name:\tgpu-app\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t4096 kB\n",
+    )
+    .unwrap();
+
+    // fd 0 is /dev/null (should be skipped even if fdinfo/0 had drm keys), fd 5 is /dev/dri/renderD128
+    symlink("/dev/null", pdir.join("fd/0")).unwrap();
+    fs::write(
+        pdir.join("fdinfo/0"),
+        "drm-driver:\tamdgpu\ndrm-client-id:\t99\ndrm-pdev:\t0000:03:00.0\ndrm-memory-vram:\t999999 KiB\n",
+    )
+    .unwrap();
+    symlink("/dev/dri/renderD128", pdir.join("fd/5")).unwrap();
+    fs::write(
+        pdir.join("fdinfo/5"),
+        "drm-driver:\tamdgpu\ndrm-client-id:\t1\ndrm-pdev:\t0000:03:00.0\ndrm-memory-vram:\t1024 KiB\n",
+    )
+    .unwrap();
+
+    let mut c = Collector::with_root(SysRoot::from_root(&root));
+    let s = c.sample();
+    let p = s.processes.iter().find(|p| p.pid == 7002).unwrap();
+    assert_eq!(p.gpu_mem_bytes, Some(1024 * 1024));
+
+    let _ = fs::remove_dir_all(&root);
+}

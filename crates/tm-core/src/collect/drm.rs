@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 
 use super::procs::ProcGpu;
-use super::{list_dir, SysRoot};
+use super::SysRoot;
 use crate::model::{EngineClass, EngineUtil};
 
 /// Values of one GPU summed over all readable DRM clients.
@@ -180,40 +180,105 @@ fn parse_fdinfo(text: &str) -> Option<(ClientKey, Client)> {
     Some(((driver, pdev, client_id), c))
 }
 
-/// Reads all DRM clients of one process from its fdinfo directory.
-fn parse_pid_fdinfo_dir(dir: &std::path::Path) -> Vec<(ClientKey, Client)> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for info in list_dir(dir) {
-        let Ok(text) = fs::read_to_string(&info) else {
-            continue;
-        };
-        if !text.contains("drm-driver:") {
-            continue;
-        }
-        if let Some((key, client)) = parse_fdinfo(&text) {
-            if seen.insert(key.clone()) {
-                out.push((key, client));
-            }
-        }
-    }
-    out
-}
-
 /// Result of reading one process.
 pub(crate) struct PidClients {
     pub clients: Vec<(ClientKey, Client)>,
-    /// False if the fdinfo directory could not be listed (other user, gone).
+    /// False if the fd/fdinfo directory could not be listed (other user, gone).
     pub readable: bool,
 }
 
-fn read_pid_clients(root: &SysRoot, pid: i32) -> PidClients {
-    let dir = root.proc.join(pid.to_string()).join("fdinfo");
-    match fs::read_dir(&dir) {
-        Ok(_) => PidClients {
-            clients: parse_pid_fdinfo_dir(&dir),
-            readable: true,
-        },
+fn parse_fdinfo_file(
+    path: &std::path::Path,
+    buf: &mut String,
+    seen: &mut HashSet<ClientKey>,
+    out: &mut Vec<(ClientKey, Client)>,
+) {
+    if !super::read_to_buf(path, buf) {
+        return;
+    }
+    if !buf.contains("drm-driver:") {
+        return;
+    }
+    if let Some((key, client)) = parse_fdinfo(buf) {
+        if seen.insert(key.clone()) {
+            out.push((key, client));
+        }
+    }
+}
+
+/// Reads all DRM clients of one process.
+///
+/// Fast path: when `/proc/<pid>/fd` exists, inspect symlink targets first and
+/// only read `fdinfo/<fd>` for descriptors pointing under `/dev/dri/`. This
+/// avoids opening thousands of non-DRM `fdinfo` files per tick.
+/// Fallback: if `fd/` does not exist (e.g. minimal test fixtures), scan
+/// `fdinfo/` directly once using the reusable buffer.
+fn read_pid_clients(
+    root: &SysRoot,
+    pid: i32,
+    buf: &mut String,
+    path: &mut std::path::PathBuf,
+) -> PidClients {
+    path.clear();
+    path.push(&root.proc);
+    path.push(pid.to_string());
+    path.push("fd");
+
+    match fs::read_dir(&*path) {
+        Ok(rd) => {
+            let mut dri_fds: Vec<std::ffi::OsString> = Vec::new();
+            for entry in rd.flatten() {
+                let fname = entry.file_name();
+                path.push(&fname);
+                let is_dri = fs::read_link(&*path)
+                    .map(|t| t.as_os_str().as_encoded_bytes().starts_with(b"/dev/dri/"))
+                    .unwrap_or(false);
+                path.pop();
+                if is_dri {
+                    dri_fds.push(fname);
+                }
+            }
+            if dri_fds.is_empty() {
+                return PidClients {
+                    clients: Vec::new(),
+                    readable: true,
+                };
+            }
+            path.pop();
+            path.push("fdinfo");
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for fd_name in dri_fds {
+                path.push(&fd_name);
+                parse_fdinfo_file(path, buf, &mut seen, &mut out);
+                path.pop();
+            }
+            PidClients {
+                clients: out,
+                readable: true,
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            path.pop();
+            path.push("fdinfo");
+            match fs::read_dir(&*path) {
+                Ok(rd) => {
+                    let mut seen = HashSet::new();
+                    let mut out = Vec::new();
+                    for entry in rd.flatten() {
+                        parse_fdinfo_file(&entry.path(), buf, &mut seen, &mut out);
+                    }
+                    PidClients {
+                        clients: out,
+                        readable: true,
+                    }
+                }
+                Err(_) => PidClients {
+                    clients: Vec::new(),
+                    readable: false,
+                },
+            }
+        }
         Err(_) => PidClients {
             clients: Vec::new(),
             readable: false,
@@ -299,6 +364,8 @@ pub(crate) struct DrmTracker {
     /// Engine counters per (pid, client) from the previous tick.
     prev: HashMap<(i32, ClientKey), HashMap<String, PrevEngine>>,
     had_prev: bool,
+    buf: String,
+    path: std::path::PathBuf,
 }
 
 /// Per-process GPU result plus whether the process fdinfo was readable.
@@ -325,7 +392,7 @@ impl DrmTracker {
         let window_ns = elapsed_secs * 1e9;
 
         for &pid in pids {
-            let read = read_pid_clients(root, pid);
+            let read = read_pid_clients(root, pid, &mut self.buf, &mut self.path);
             let clients = if read.readable {
                 read.clients
             } else if let Some(p) = privileged.get(&pid) {

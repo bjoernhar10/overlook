@@ -24,6 +24,8 @@ const USAGE: &str = "Usage:
   overlook-cli --start <unit> [--user]    Start a service (without --user: system scope)
   overlook-cli --stop <unit> [--user]     Stop a service
   overlook-cli --restart <unit> [--user]  Restart a service
+  overlook-cli bench [--ticks N] [--procs N] [--live]
+                                     Benchmark sampling tick overhead (synthetic or live)
   overlook-cli --help                Print this help";
 
 enum ServiceAction {
@@ -61,6 +63,11 @@ enum Output {
         action: ServiceAction,
         name: String,
         scope: ServiceScope,
+    },
+    Bench {
+        ticks: usize,
+        procs: usize,
+        live: bool,
     },
     Help,
 }
@@ -142,6 +149,39 @@ fn parse_history(args: &[&str]) -> Result<Output, String> {
     })
 }
 
+fn parse_bench(args: &[&str]) -> Result<Output, String> {
+    let mut ticks: usize = 50;
+    let mut procs: usize = 500;
+    let mut live = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--live" => live = true,
+            "--ticks" => {
+                i += 1;
+                let v = args.get(i).ok_or("--ticks requires a positive integer")?;
+                ticks = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("Invalid tick count '{v}'"))?;
+            }
+            "--procs" => {
+                i += 1;
+                let v = args.get(i).ok_or("--procs requires a positive integer")?;
+                procs = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("Invalid process count '{v}'"))?;
+            }
+            other => return Err(format!("Invalid bench argument: {other}")),
+        }
+        i += 1;
+    }
+    Ok(Output::Bench { ticks, procs, live })
+}
+
 fn parse(args: &[String]) -> Result<Output, String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
@@ -169,6 +209,7 @@ fn parse(args: &[String]) -> Result<Output, String> {
             });
         }
         ["history", rest @ ..] => return parse_history(rest),
+        ["bench", rest @ ..] => return parse_bench(rest),
         ["--term", pid] => return Ok(Output::Term(parse_pid(pid)?)),
         ["--kill", pid] => return Ok(Output::Kill(parse_pid(pid)?)),
         ["-h"] | ["--help"] => return Ok(Output::Help),
@@ -261,6 +302,10 @@ fn run() -> Result<String, (u8, String)> {
     let output = parse(&args).map_err(|e| (2, format!("{e}\n\n{USAGE}")))?;
     let json = match output {
         Output::Help => return Ok(USAGE.to_owned()),
+        Output::Bench { ticks, procs, live } => {
+            let report = run_bench(ticks, procs, live).map_err(|e| (1, e))?;
+            serde_json::to_string_pretty(&report)
+        }
         Output::Mock => serde_json::to_string_pretty(&mock_snapshot()),
         Output::Live => {
             let snapshot = live_snapshot().map_err(|e| (1, e))?;
@@ -362,4 +407,206 @@ fn main() -> ExitCode {
             ExitCode::from(code)
         }
     }
+}
+
+fn self_cpu_secs() -> f64 {
+    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0.0;
+    };
+    let Some(close) = stat.rfind(')') else {
+        return 0.0;
+    };
+    let mut it = stat[close + 1..].split_whitespace();
+    let utime: u64 = it.nth(11).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let stime: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let hz = unsafe { libc_clk_tck() };
+    (utime + stime) as f64 / hz
+}
+
+unsafe fn libc_clk_tck() -> f64 {
+    extern "C" {
+        fn sysconf(name: i32) -> i64;
+    }
+    const _SC_CLK_TCK: i32 = 2;
+    let v = sysconf(_SC_CLK_TCK);
+    if v > 0 {
+        v as f64
+    } else {
+        100.0
+    }
+}
+
+fn self_rss_kib() -> u64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    status
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k == "VmRSS")
+                .then(|| v.split_whitespace().next()?.parse::<u64>().ok())
+                .flatten()
+        })
+        .unwrap_or(0)
+}
+
+fn build_synthetic_sysroot(n_procs: usize) -> Result<std::path::PathBuf, String> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!("overlook-bench-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("proc")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(root.join("sys/class/drm")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(root.join("sys/class/net")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(root.join("sys/block")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(root.join("sys/class/hwmon")).map_err(|e| e.to_string())?;
+
+    fs::write(
+        root.join("proc/stat"),
+        "cpu  10000 0 5000 85000 0 0 0 0 0 0\ncpu0 5000 0 2500 42500 0 0 0 0 0 0\ncpu1 5000 0 2500 42500 0 0 0 0 0 0\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        root.join("proc/meminfo"),
+        "MemTotal:       32768000 kB\nMemAvailable:   20000000 kB\nSwapTotal:       8388608 kB\nSwapFree:        8000000 kB\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(root.join("proc/diskstats"), "").map_err(|e| e.to_string())?;
+
+    for i in 0..n_procs {
+        let pid = 1000 + i as i32;
+        let pdir = root.join("proc").join(pid.to_string());
+        let fd_dir = pdir.join("fd");
+        let fdinfo_dir = pdir.join("fdinfo");
+        fs::create_dir_all(&fd_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&fdinfo_dir).map_err(|e| e.to_string())?;
+
+        let name = format!("worker-{i}");
+        fs::write(
+            pdir.join("stat"),
+            format!(
+                "{pid} ({name}) S 1 {pid} {pid} 0 -1 4194304 0 0 0 0 120 30 0 0 20 0 4 0 {} 0 4096",
+                100 + i
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            pdir.join("status"),
+            format!(
+                "Name:\t{name}\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t32768 kB\nVmSwap:\t0 kB\n"
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            pdir.join("cmdline"),
+            format!("/usr/bin/{name}\0--flag\0value\0"),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            pdir.join("io"),
+            "rchar: 100000\nwchar: 50000\nread_bytes: 40960\nwrite_bytes: 16384\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            pdir.join("smaps_rollup"),
+            "00400000-7fff00000000 ---p 00000000 00:00 0\nRss:               32768 kB\nPss:               24576 kB\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let app_group = i % 20;
+        fs::write(
+            pdir.join("cgroup"),
+            format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.example.app{app_group}-12345.scope\n"),
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 16 non-DRI fds per process (realistic baseline)
+        for fd in 0..16 {
+            let target = if fd < 3 {
+                "/dev/null"
+            } else {
+                "socket:[12345]"
+            };
+            let _ = symlink(target, fd_dir.join(fd.to_string()));
+            fs::write(
+                fdinfo_dir.join(fd.to_string()),
+                "pos:\t0\nflags:\t0100002\nmnt_id:\t24\n",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        // 10 processes also hold a DRM render node fd
+        if i < 10 {
+            let _ = symlink("/dev/dri/renderD128", fd_dir.join("20"));
+            fs::write(
+                fdinfo_dir.join("20"),
+                format!("pos:\t0\nflags:\t0100002\ndrm-driver:\txe\ndrm-client-id:\t{i}\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram0:\t16384 KiB\ndrm-cycles-rcs:\t1000\ndrm-total-cycles-rcs:\t10000\n"),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(root)
+}
+
+fn run_bench(ticks: usize, n_procs: usize, live: bool) -> Result<serde_json::Value, String> {
+    use std::time::Instant;
+    use tm_core::collect::{Collector, SysRoot};
+
+    let tmp = if live {
+        None
+    } else {
+        Some(build_synthetic_sysroot(n_procs)?)
+    };
+    let root = match &tmp {
+        Some(p) => SysRoot::from_root(p),
+        None => SysRoot::system(),
+    };
+    let mut collector = Collector::with_root(root);
+
+    // Warmup
+    for _ in 0..5 {
+        let _ = collector.sample();
+    }
+
+    let cpu_before = self_cpu_secs();
+    let mut times_ms = Vec::with_capacity(ticks);
+    let mut last_procs = 0usize;
+    for _ in 0..ticks {
+        let t0 = Instant::now();
+        let snap = collector.sample();
+        times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        last_procs = snap.processes.len();
+    }
+    let cpu_after = self_cpu_secs();
+    let rss_kib = self_rss_kib();
+
+    if let Some(p) = tmp {
+        let _ = std::fs::remove_dir_all(p);
+    }
+
+    times_ms.sort_by(|a, b| a.total_cmp(b));
+    let sum: f64 = times_ms.iter().sum();
+    let mean_ms = sum / times_ms.len() as f64;
+    let median_ms = times_ms[times_ms.len() / 2];
+    let p95_idx = ((times_ms.len() as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(times_ms.len() - 1);
+    let p95_ms = times_ms[p95_idx];
+    let min_ms = times_ms[0];
+    let max_ms = *times_ms.last().unwrap();
+    let cpu_secs_per_tick = (cpu_after - cpu_before) / ticks as f64;
+    let cpu_pct_at_1s = cpu_secs_per_tick * 100.0;
+
+    Ok(serde_json::json!({
+        "mode": if live { "live" } else { "synthetic" },
+        "ticks": ticks,
+        "processes": last_procs,
+        "mean_ms": (mean_ms * 1000.0).round() / 1000.0,
+        "median_ms": (median_ms * 1000.0).round() / 1000.0,
+        "p95_ms": (p95_ms * 1000.0).round() / 1000.0,
+        "min_ms": (min_ms * 1000.0).round() / 1000.0,
+        "max_ms": (max_ms * 1000.0).round() / 1000.0,
+        "cpu_pct_at_1s": (cpu_pct_at_1s * 1000.0).round() / 1000.0,
+        "rss_kib": rss_kib,
+    }))
 }
