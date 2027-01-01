@@ -222,18 +222,28 @@ impl ServicesView {
         });
         let filtered = gtk::FilterListModel::new(Some(tree.clone()), Some(filter.clone()));
         let kind_filter: Rc<Cell<Option<tm_core::UnitKind>>> = Rc::new(Cell::new(None));
+        let scope_filter: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
         let kind_model = gtk::FilterListModel::new(
             Some(filtered),
             Some(gtk::CustomFilter::new({
                 let kf = kind_filter.clone();
+                let sf = scope_filter.clone();
                 move |obj| {
-                    let Some(want) = kf.get() else {
-                        return true;
+                    let row = match row_of(obj) {
+                        Some(row) if row.kind() != RowKind::Section => row,
+                        _ => return true,
                     };
-                    match row_of(obj) {
-                        Some(row) if row.kind() != RowKind::Section => row.service().kind == want,
-                        _ => true,
+                    if let Some(want) = kf.get() {
+                        if row.service().kind != want {
+                            return false;
+                        }
                     }
+                    if let Some(system) = sf.get() {
+                        if row.service().system != system {
+                            return false;
+                        }
+                    }
+                    true
                 }
             })),
         );
@@ -415,6 +425,10 @@ impl ServicesView {
         kind_drop.add_css_class("kind-drop");
         kind_drop.set_tooltip_text(Some("Filter by unit type"));
         chips.append(&kind_drop);
+        let scope_drop = gtk::DropDown::from_strings(&["System and user", "System", "User"]);
+        scope_drop.add_css_class("kind-drop");
+        scope_drop.set_tooltip_text(Some("Filter by scope"));
+        chips.append(&scope_drop);
         let mut chip_buttons = Vec::new();
         for (_, label) in FILTERS {
             let b = gtk::ToggleButton::with_label(label);
@@ -513,6 +527,22 @@ impl ServicesView {
                     1 => Some(tm_core::UnitKind::Service),
                     2 => Some(tm_core::UnitKind::Socket),
                     3 => Some(tm_core::UnitKind::Timer),
+                    _ => None,
+                });
+                if let Some(t) = t.upgrade() {
+                    if let Some(f) = t.kind_model.filter() {
+                        f.changed(gtk::FilterChange::Different);
+                    }
+                    t.update_summary();
+                }
+            });
+        }
+        {
+            let t = Rc::downgrade(&this);
+            scope_drop.connect_selected_notify(move |d| {
+                scope_filter.set(match d.selected() {
+                    1 => Some(true),
+                    2 => Some(false),
                     _ => None,
                 });
                 if let Some(t) = t.upgrade() {

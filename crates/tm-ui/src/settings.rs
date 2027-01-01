@@ -248,7 +248,7 @@ impl Default for ProcColumns {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub theme: ThemeKind,
     pub update_interval: UpdateInterval,
@@ -256,6 +256,60 @@ pub struct Settings {
     pub net_unit: NetUnit,
     pub mem_unit: MemUnit,
     pub proc_columns: ProcColumns,
+    /// Last size of the mini view window.
+    pub mini_size: (i32, i32),
+    /// Process table column order (column keys, left to right).
+    pub proc_column_order: Vec<String>,
+    /// Process table column widths by column key.
+    pub proc_column_widths: Vec<(String, i32)>,
+    /// Process table sort column key and direction.
+    pub proc_sort: (String, bool),
+}
+
+/// Default process column order.
+pub const DEFAULT_COLUMN_ORDER: [&str; 9] = [
+    "name", "pid", "user", "cpu", "mem", "swap", "disk", "gpu", "gpu_mem",
+];
+
+pub fn default_column_order() -> Vec<String> {
+    DEFAULT_COLUMN_ORDER.iter().map(|s| s.to_string()).collect()
+}
+
+/// Normalizes a stored column order: keeps known keys once, Name first, and
+/// appends any missing columns in default order.
+pub fn normalize_column_order(order: &[String]) -> Vec<String> {
+    let mut out = vec!["name".to_string()];
+    for key in order {
+        let key = key.trim().to_ascii_lowercase();
+        if key != "name" && DEFAULT_COLUMN_ORDER.contains(&key.as_str()) && !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    for key in DEFAULT_COLUMN_ORDER {
+        if !out.iter().any(|k| k == key) {
+            out.push(key.to_string());
+        }
+    }
+    out
+}
+
+pub const MINI_DEFAULT_SIZE: (i32, i32) = (320, 380);
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeKind::default(),
+            update_interval: UpdateInterval::default(),
+            graph_window: GraphWindow::default(),
+            net_unit: NetUnit::default(),
+            mem_unit: MemUnit::default(),
+            proc_columns: ProcColumns::default(),
+            mini_size: MINI_DEFAULT_SIZE,
+            proc_column_order: default_column_order(),
+            proc_column_widths: Vec::new(),
+            proc_sort: ("mem".to_string(), true),
+        }
+    }
 }
 
 impl Settings {
@@ -302,7 +356,7 @@ impl Settings {
     pub fn to_toml(&self) -> String {
         let c = self.proc_columns;
         format!(
-            "theme = \"{}\"\nupdate_interval = \"{}\"\ngraph_window = \"{}\"\nnet_unit = \"{}\"\nmem_unit = \"{}\"\n\n[process_columns]\npid = {}\nuser = {}\ncpu = {}\nmem = {}\nswap = {}\ndisk = {}\ngpu = {}\ngpu_mem = {}\n",
+            "theme = \"{}\"\nupdate_interval = \"{}\"\ngraph_window = \"{}\"\nnet_unit = \"{}\"\nmem_unit = \"{}\"\n\n[process_columns]\npid = {}\nuser = {}\ncpu = {}\nmem = {}\nswap = {}\ndisk = {}\ngpu = {}\ngpu_mem = {}\n\n[mini_view]\nwidth = {}\nheight = {}\n\n[process_table]\norder = \"{}\"\nsort = \"{}\"\nsort_desc = {}\nwidths = \"{}\"\n",
             self.theme.as_str(),
             self.update_interval.as_str(),
             self.graph_window.as_str(),
@@ -316,6 +370,16 @@ impl Settings {
             c.disk,
             c.gpu,
             c.gpu_mem,
+            self.mini_size.0,
+            self.mini_size.1,
+            normalize_column_order(&self.proc_column_order).join(","),
+            self.proc_sort.0,
+            self.proc_sort.1,
+            self.proc_column_widths
+                .iter()
+                .map(|(k, w)| format!("{k}:{w}"))
+                .collect::<Vec<_>>()
+                .join(","),
         )
     }
 
@@ -365,6 +429,47 @@ impl Settings {
                     }
                     _ => {}
                 }
+            } else if section == "process_table" {
+                match key {
+                    "order" => {
+                        let order: Vec<String> =
+                            val.split(',').map(|s| s.trim().to_string()).collect();
+                        out.proc_column_order = normalize_column_order(&order);
+                    }
+                    "sort" => {
+                        if DEFAULT_COLUMN_ORDER.contains(&val) {
+                            out.proc_sort.0 = val.to_string();
+                        }
+                    }
+                    "sort_desc" => {
+                        if let Ok(b) = val.parse::<bool>() {
+                            out.proc_sort.1 = b;
+                        }
+                    }
+                    "widths" => {
+                        out.proc_column_widths = val
+                            .split(',')
+                            .filter_map(|part| {
+                                let (k, w) = part.split_once(':')?;
+                                let k = k.trim().to_ascii_lowercase();
+                                let w = w.trim().parse::<i32>().ok()?;
+                                DEFAULT_COLUMN_ORDER
+                                    .contains(&k.as_str())
+                                    .then_some((k, w.clamp(40, 1200)))
+                            })
+                            .collect();
+                    }
+                    _ => {}
+                }
+            } else if section == "mini_view" {
+                if let Ok(n) = val.parse::<i32>() {
+                    let n = n.clamp(200, 4000);
+                    match key {
+                        "width" => out.mini_size.0 = n,
+                        "height" => out.mini_size.1 = n,
+                        _ => {}
+                    }
+                }
             } else if section == "process_columns" {
                 let parsed = match val {
                     "true" => Some(true),
@@ -402,6 +507,7 @@ mod tests {
             graph_window: GraphWindow::Min15,
             net_unit: NetUnit::Bytes,
             mem_unit: MemUnit::Si,
+            mini_size: (300, 420),
             proc_columns: ProcColumns {
                 pid: false,
                 user: true,
@@ -412,6 +518,7 @@ mod tests {
                 gpu: false,
                 gpu_mem: true,
             },
+            ..Settings::default()
         };
         let toml = orig.to_toml();
         let parsed = Settings::from_toml(&toml);
@@ -426,5 +533,87 @@ mod tests {
         assert_eq!(parsed.theme, ThemeKind::Mocha);
         assert!(parsed.proc_columns.user);
         assert!(parsed.proc_columns.pid);
+    }
+
+    #[test]
+    fn process_column_choices_persist_through_toml_and_reset_to_defaults() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.proc_columns, ProcColumns::default());
+        assert!(
+            !settings.proc_columns.user,
+            "User column is hidden by default"
+        );
+        settings.proc_columns = ProcColumns {
+            pid: false,
+            user: true,
+            cpu: false,
+            mem: true,
+            swap: false,
+            disk: false,
+            gpu: true,
+            gpu_mem: false,
+        };
+        let loaded = Settings::from_toml(&settings.to_toml());
+        assert_eq!(loaded.proc_columns, settings.proc_columns);
+
+        // Reset to default restores the default column set.
+        settings.proc_columns = ProcColumns::default();
+        let reset = Settings::from_toml(&settings.to_toml());
+        assert_eq!(reset.proc_columns, ProcColumns::default());
+        assert!(reset.proc_columns.pid && reset.proc_columns.mem);
+    }
+
+    #[test]
+    fn mini_view_size_roundtrips_and_rejects_invalid_values() {
+        let settings = Settings {
+            mini_size: (280, 360),
+            ..Settings::default()
+        };
+        assert_eq!(
+            Settings::from_toml(&settings.to_toml()).mini_size,
+            (280, 360)
+        );
+        let parsed = Settings::from_toml("[mini_view]\nwidth = wide\nheight = 10\n");
+        assert_eq!(parsed.mini_size, (MINI_DEFAULT_SIZE.0, 200));
+        assert_eq!(Settings::default().mini_size, MINI_DEFAULT_SIZE);
+    }
+
+    #[test]
+    fn process_table_order_widths_and_sort_persist() {
+        let settings = Settings {
+            proc_column_order: ["name", "cpu", "mem", "pid"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            proc_column_widths: vec![("name".into(), 320), ("cpu".into(), 80)],
+            proc_sort: ("cpu".into(), false),
+            ..Settings::default()
+        };
+        let loaded = Settings::from_toml(&settings.to_toml());
+        assert_eq!(
+            loaded.proc_column_order,
+            ["name", "cpu", "mem", "pid", "user", "swap", "disk", "gpu", "gpu_mem"]
+        );
+        assert_eq!(loaded.proc_column_widths, settings.proc_column_widths);
+        assert_eq!(loaded.proc_sort, ("cpu".to_string(), false));
+    }
+
+    #[test]
+    fn column_order_normalization_drops_unknown_and_duplicates() {
+        let order: Vec<String> = ["gpu", "bogus", "gpu", "name", "pid"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            normalize_column_order(&order),
+            ["name", "gpu", "pid", "user", "cpu", "mem", "swap", "disk", "gpu_mem"]
+        );
+        let parsed = Settings::from_toml(
+            "[process_table]\norder = \"pid,name\"\nsort = nope\nwidths = \"cpu:abc,mem:10\"\n",
+        );
+        assert_eq!(parsed.proc_column_order[0], "name");
+        assert_eq!(parsed.proc_column_order[1], "pid");
+        assert_eq!(parsed.proc_sort, ("mem".to_string(), true));
+        assert_eq!(parsed.proc_column_widths, vec![("mem".to_string(), 40)]);
     }
 }

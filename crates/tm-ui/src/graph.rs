@@ -2,7 +2,7 @@
 //!
 //! All surface, grid, axis, and series colors come from `theme::current_palette()`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::cairo::{Context, FontSlant, FontWeight};
@@ -76,12 +76,38 @@ pub fn graph_area(spec: SharedSpec, height: i32) -> gtk::DrawingArea {
 /// Compact axis-free sparkline for the device sidebar and mini view.
 #[allow(clippy::type_complexity)]
 pub fn sparkline(values: Rc<RefCell<(Vec<Option<f64>>, Rgb, Scale, usize)>>) -> gtk::DrawingArea {
+    sparkline_with_opacity(values, Rc::new(Cell::new(1.0)))
+}
+
+/// Sparkline whose line opacity can be changed (sidebar: 70 %, selected 100 %).
+#[allow(clippy::type_complexity)]
+pub fn sparkline_with_opacity(
+    values: Rc<RefCell<(Vec<Option<f64>>, Rgb, Scale, usize)>>,
+    opacity: Rc<Cell<f64>>,
+) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
-    area.set_content_width(64);
-    area.set_content_height(18);
+    area.set_content_width(72);
+    area.set_content_height(24);
     area.set_draw_func(move |_, cr, w, h| {
         let v = values.borrow();
-        draw_spark(cr, f64::from(w), f64::from(h), &v.0, v.1, v.2, v.3);
+        let alpha = opacity.get();
+        let _ = cr.save();
+        // Fewer than 3 samples: draw nothing instead of a dot or dash.
+        if v.0.iter().filter(|x| x.is_some()).count() >= 3 {
+            cr.push_group();
+            draw_spark(cr, f64::from(w), f64::from(h), &v.0, v.1, v.2, v.3);
+            let _ = cr.pop_group_to_source();
+            let _ = cr.paint_with_alpha(alpha);
+        } else {
+            draw_now_edge(
+                cr,
+                f64::from(w),
+                0.0,
+                f64::from(h),
+                theme::current_palette(),
+            );
+        }
+        let _ = cr.restore();
     });
     area
 }
@@ -240,6 +266,9 @@ fn draw_series(
     if n == 0 {
         return;
     }
+    // Time-based windows can hold more samples than the nominal slot count
+    // (e.g. after lowering the update interval); fit them instead of clipping.
+    let capacity = capacity.max(n);
     let mut last_pt = None;
     for (a, b) in trace(&s.values) {
         let pts: Vec<(f64, f64)> = (a..b)
@@ -283,7 +312,14 @@ fn draw_series(
     if end_dot {
         if let Some((x, y)) = last_pt {
             cr.set_source_rgb(s.color.0, s.color.1, s.color.2);
-            cr.arc((x - 1.5).max(left), y, 2.5, 0.0, std::f64::consts::TAU);
+            // 2 px endpoint with a 1 px ring in the card color.
+            let x = (x - 2.0).max(left + 2.0);
+            let panel = theme::current_palette().panel_rgb;
+            cr.set_source_rgb(panel.0, panel.1, panel.2);
+            cr.arc(x, y, 3.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+            cr.set_source_rgb(s.color.0, s.color.1, s.color.2);
+            cr.arc(x, y, 2.0, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
         }
     }
@@ -349,11 +385,6 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
         cr.move_to(left, y);
         cr.line_to(left + pw, y);
     }
-    for i in 1..=6 {
-        let x = (left + pw * f64::from(i) / 6.0).floor() + 0.5;
-        cr.move_to(x, top);
-        cr.line_to(x, top + ph);
-    }
     let _ = cr.stroke();
 
     if spec
@@ -388,12 +419,15 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
             pw,
             ph - 4.0,
             max,
-            if s.fill { 0.17 } else { 0.0 },
+            if s.fill { 0.12 } else { 0.0 },
             1.5,
             true,
         );
     }
     let _ = cr.restore();
+
+    // Signature "Now" edge: 1 px hairline at the right plot edge.
+    draw_now_edge(cr, left + pw, top, ph, pal);
 
     // Axis labels
     cr.set_source_rgb(pal.axis_rgb.0, pal.axis_rgb.1, pal.axis_rgb.2);
@@ -408,6 +442,16 @@ pub fn draw_graph(cr: &Context, w: f64, h: f64, spec: &GraphSpec) {
     let mw = text_width(cr, mid_label);
     text(cr, mid_label, left + pw / 2.0 - mw / 2.0, base, false);
     text(cr, "Now", left + pw, base, true);
+}
+
+fn draw_now_edge(cr: &Context, x: f64, top: f64, h: f64, pal: theme::Palette) {
+    let (r, g, b) = pal.text_rgb;
+    cr.set_source_rgba(r, g, b, 0.14);
+    cr.set_line_width(1.0);
+    let x = x.floor() - 0.5;
+    cr.move_to(x, top);
+    cr.line_to(x, top + h);
+    let _ = cr.stroke();
 }
 
 /// Clips per-core mini graphs to their small rounded corners.
@@ -446,10 +490,12 @@ pub fn draw_spark(
         w,
         h - pad * 2.0,
         max,
-        0.18,
+        0.10,
         1.25,
         false,
     );
+    // Sparklines share the Now edge with the main graphs.
+    draw_now_edge(cr, w, 0.0, h, theme::current_palette());
 }
 
 #[cfg(test)]

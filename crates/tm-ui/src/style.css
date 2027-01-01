@@ -32,7 +32,7 @@ headerbar.top-bar {
 .app-name {
   color: @c-text;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
   padding: 0 @s-m 0 0;
   margin-right: @s-s;
 }
@@ -166,29 +166,11 @@ button.device-card.selected {
   background-color: @c-surface0;
 }
 
-button.device-card.selected.accent-cpu {
-  box-shadow: inset 3px 0 0 @c-cpu;
-}
 
-button.device-card.selected.accent-mem {
-  box-shadow: inset 3px 0 0 @c-mem;
-}
 
-button.device-card.selected.accent-disk {
-  box-shadow: inset 3px 0 0 @c-disk;
-}
 
-button.device-card.selected.accent-net {
-  box-shadow: inset 3px 0 0 @c-net;
-}
 
-button.device-card.selected.accent-gpu {
-  box-shadow: inset 3px 0 0 @c-gpu;
-}
 
-button.device-card.selected.accent-fan {
-  box-shadow: inset 3px 0 0 @c-fan;
-}
 
 .card-title {
   color: @c-text;
@@ -224,7 +206,7 @@ button.device-card.selected.accent-fan {
 .detail-title {
   color: @c-text;
   font-size: 19px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .detail-subtitle {
@@ -235,7 +217,7 @@ button.device-card.selected.accent-fan {
 .detail-headline {
   color: @c-text;
   font-size: 20px;
-  font-weight: 600;
+  font-weight: 500;
   font-feature-settings: "tnum" 1;
 }
 
@@ -273,34 +255,16 @@ button.device-card.selected.accent-fan {
 .graph-card,
 .facts {
   background-color: @c-mantle;
-  border: 1px solid @c-surface0;
+  border: 1px solid @c-border;
   border-radius: @r-panel;
   padding: @s-m @s-l;
 }
 
-.accent-cpu .graph-card.primary-graph {
-  border-color: @c-cpu-border;
-}
 
-.accent-mem .graph-card.primary-graph {
-  border-color: @c-mem-border;
-}
 
-.accent-disk .graph-card.primary-graph {
-  border-color: @c-disk-border;
-}
 
-.accent-net .graph-card.primary-graph {
-  border-color: @c-net-border;
-}
 
-.accent-gpu .graph-card.primary-graph {
-  border-color: @c-gpu-border;
-}
 
-.accent-fan .graph-card.primary-graph {
-  border-color: @c-fan-border;
-}
 
 .compact .graph-card,
 .compact .facts {
@@ -434,8 +398,8 @@ columnview.data-view {
 }
 
 columnview.data-view > header {
-  background-color: @c-header-tint;
-  border-bottom: 2px solid @c-header-accent;
+  background-color: @c-base;
+  border-bottom: 1px solid @c-border;
   border-radius: @r-none;
 }
 
@@ -481,7 +445,7 @@ columnview.data-view > listview > row > cell {
 
 .section-cell {
   color: @c-text;
-  font-weight: 600;
+  font-weight: 500;
   font-size: 13px;
 }
 
@@ -680,4 +644,81 @@ toast {
   color: @c-text;
   border: 1px solid @c-surface1;
   border-radius: @r-item;
+}
+
+/* Detail dialogs: two-column property lists in Overlook colors */
+.detail-dialog,
+.detail-dialog .prop-list {
+  background-color: @c-base;
+  color: @c-text;
+}
+
+.detail-dialog headerbar.dialog-header {
+  background-color: @c-mantle;
+  border-bottom: 1px solid @c-border;
+  box-shadow: none;
+}
+
+.dialog-title {
+  color: @c-text;
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.dialog-subtitle {
+  color: @c-subtext;
+  font-size: 12px;
+}
+
+.prop-list {
+  padding: @s-xl;
+}
+
+.prop-group-title {
+  color: @c-subtext;
+  font-size: 12px;
+  font-weight: 500;
+  padding-bottom: @s-xs;
+}
+
+.prop-row {
+  min-height: 28px;
+  padding: @s-xs 0;
+  border-top: 1px solid @c-row-sep;
+}
+
+.prop-row.first {
+  border-top: none;
+}
+
+.prop-label {
+  color: @c-subtext;
+  font-size: 12px;
+}
+
+.prop-value {
+  color: @c-text;
+  font-size: 13px;
+  font-feature-settings: "tnum" 1;
+}
+
+.prop-value.mono {
+  font-family: "JetBrains Mono", "Noto Sans Mono", monospace;
+  font-size: 12px;
+}
+
+.column-chooser {
+  padding: @s-s;
+}
+
+/* Mini view */
+.mini-list {
+  padding: @s-m;
+}
+
+.mini-row {
+  padding: @s-s @s-m;
+  border-radius: @r-item;
+  background-color: @c-mantle;
+  border: 1px solid @c-border;
 }

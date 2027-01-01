@@ -30,6 +30,7 @@ struct Card {
     value: gtk::Label,
     spark: gtk::DrawingArea,
     spark_data: SparkData,
+    spark_opacity: Rc<Cell<f64>>,
 }
 
 struct GraphView {
@@ -123,13 +124,32 @@ fn hex(c: Rgb) -> String {
 
 /// Shared layout for every Performance device: one title row, one row containing
 /// the main graph and its facts, followed by full-width supporting panels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Compact,
+    Standard,
+    Wide,
+}
+
+impl Layout {
+    fn for_width(width: i32) -> Self {
+        if width < COMPACT_WIDTH {
+            Layout::Compact
+        } else if width < 1680 {
+            Layout::Standard
+        } else {
+            Layout::Wide
+        }
+    }
+}
+
 fn shared_detail_layout(
     title: &gtk::Box,
     headline_box: &gtk::Box,
     main: &gtk::Box,
     facts: &gtk::Box,
     lower: &[&gtk::Box],
-) -> gtk::Box {
+) -> (gtk::Box, gtk::Box) {
     let body = gtk::Box::new(gtk::Orientation::Vertical, space::L);
     body.add_css_class("detail-body");
 
@@ -151,7 +171,7 @@ fn shared_detail_layout(
     for panel in lower {
         body.append(*panel);
     }
-    body
+    (body, top_row)
 }
 
 type CoreData = Rc<RefCell<(Vec<Option<f64>>, usize, Rgb)>>;
@@ -174,6 +194,8 @@ pub struct PerformanceView {
     selected: RefCell<String>,
     search: RefCell<String>,
     compact: Cell<bool>,
+    layout: Cell<Layout>,
+    top_row: gtk::Box,
     on_select: RefCell<Option<Box<dyn Fn()>>>,
     on_window: WindowCb,
     window_btns: [gtk::ToggleButton; 3],
@@ -205,7 +227,7 @@ impl PerformanceView {
         sidebar.add_css_class("sidebar");
         let sidebar_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_width(232)
+            .min_content_width(264)
             .child(&sidebar)
             .build();
         sidebar_scroll.add_css_class("sidebar-scroll");
@@ -223,15 +245,11 @@ impl PerformanceView {
         title_col.append(&detail_title);
         title_col.append(&detail_subtitle);
 
-        let headline_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        headline_dot.add_css_class("headline-dot");
-        headline_dot.set_valign(gtk::Align::Center);
         let detail_headline = gtk::Label::new(None);
         detail_headline.set_xalign(1.0);
         detail_headline.add_css_class("detail-headline");
         let headline_box = gtk::Box::new(gtk::Orientation::Horizontal, space::S);
         headline_box.set_valign(gtk::Align::Center);
-        headline_box.append(&headline_dot);
         headline_box.append(&detail_headline);
 
         // Segmented 1m | 5m | 15m graph window control.
@@ -293,9 +311,9 @@ impl PerformanceView {
 
         let facts = gtk::Box::new(gtk::Orientation::Vertical, 0);
         facts.add_css_class("facts");
-        facts.set_width_request(240);
+        facts.set_width_request(300);
 
-        let detail_body = shared_detail_layout(
+        let (detail_body, top_row) = shared_detail_layout(
             &title_col,
             &headline_box,
             &main_graph.root,
@@ -323,6 +341,8 @@ impl PerformanceView {
             selected: RefCell::new("cpu".into()),
             search: RefCell::new(String::new()),
             compact: Cell::new(false),
+            layout: Cell::new(Layout::Standard),
+            top_row,
             on_select: RefCell::new(None),
             on_window: RefCell::new(None),
             window_btns: [b1.clone(), b5.clone(), b15.clone()],
@@ -387,33 +407,56 @@ impl PerformanceView {
         self.updating_window_btns.set(false);
     }
 
-    /// Switches spacing and sidebar width between regular and compact layouts.
-    pub fn set_compact(&self, compact: bool) {
-        if self.compact.replace(compact) == compact {
+    /// Applies the layout for a breakpoint (compact / standard / wide).
+    fn set_layout(&self, layout: Layout) {
+        if self.layout.replace(layout) == layout {
             return;
         }
+        let compact = layout == Layout::Compact;
+        self.compact.set(compact);
         if compact {
             self.root.add_css_class("compact");
             self.detail_body.add_css_class("compact");
             self.detail_body.set_spacing(space::M);
-            self.sidebar_scroll.set_min_content_width(196);
-            self.facts.set_width_request(212);
+            self.sidebar_scroll.set_min_content_width(220);
+            self.facts.set_width_request(272);
+            self.top_row.set_orientation(gtk::Orientation::Vertical);
+            self.facts.set_hexpand(true);
             self.cores_grid.set_min_children_per_line(3);
             self.cores_grid.set_max_children_per_line(6);
         } else {
             self.root.remove_css_class("compact");
             self.detail_body.remove_css_class("compact");
             self.detail_body.set_spacing(space::L);
-            self.sidebar_scroll.set_min_content_width(232);
-            self.facts.set_width_request(240);
+            self.root.remove_css_class("compact");
+            self.detail_body.remove_css_class("compact");
+            self.detail_body.set_spacing(space::L);
+            self.top_row.set_orientation(gtk::Orientation::Horizontal);
+            self.facts.set_hexpand(false);
+            if layout == Layout::Wide {
+                self.sidebar_scroll.set_min_content_width(288);
+                self.facts.set_width_request(320);
+            } else {
+                self.sidebar_scroll.set_min_content_width(264);
+                self.facts.set_width_request(300);
+            }
             self.cores_grid.set_min_children_per_line(4);
             self.cores_grid.set_max_children_per_line(8);
         }
     }
 
+    /// Facts column: 272 px between 1040 and 1279 px window width.
+    fn apply_facts_width(&self, width: i32) {
+        if self.layout.get() == Layout::Standard {
+            self.facts
+                .set_width_request(if width < 1280 { 272 } else { 300 });
+        }
+    }
+
     pub fn apply_width(&self, width: i32) {
         if width > 0 {
-            self.set_compact(width < COMPACT_WIDTH);
+            self.set_layout(Layout::for_width(width));
+            self.apply_facts_width(width);
         }
     }
 
@@ -442,9 +485,12 @@ impl PerformanceView {
         for (cid, card) in self.cards.borrow().iter() {
             if cid == id {
                 card.button.add_css_class("selected");
+                card.spark_opacity.set(1.0);
             } else {
                 card.button.remove_css_class("selected");
+                card.spark_opacity.set(0.7);
             }
+            card.spark.queue_draw();
         }
     }
 
@@ -489,7 +535,8 @@ impl PerformanceView {
             d.spark_scale,
             d.spark_capacity,
         )));
-        let spark = graph::sparkline(spark_data.clone());
+        let spark_opacity = Rc::new(Cell::new(0.7));
+        let spark = graph::sparkline_with_opacity(spark_data.clone(), spark_opacity.clone());
         spark.set_halign(gtk::Align::End);
 
         let right = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -522,6 +569,7 @@ impl PerformanceView {
             value,
             spark,
             spark_data,
+            spark_opacity,
         }
     }
 
