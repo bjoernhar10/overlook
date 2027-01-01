@@ -124,6 +124,21 @@ pub struct GpuStats {
     /// `util_pct` is the maximum across these classes.
     #[serde(default)]
     pub engines: Option<Vec<EngineUtil>>,
+    /// Memory clock in MHz (amdgpu `pp_dpm_mclk`, NVIDIA NVML).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_clock_mhz: Option<u32>,
+    /// Shared/GTT memory used in bytes (amdgpu `mem_info_gtt_used`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gtt_used_bytes: Option<u64>,
+    /// Shared/GTT memory total in bytes (amdgpu `mem_info_gtt_total`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gtt_total_bytes: Option<u64>,
+    /// GPU fan speed in RPM (hwmon `fan1_input`, NVIDIA NVML).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_rpm: Option<u32>,
+    /// GPU fan speed in percent (NVIDIA NVML, hwmon `pwm1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_pct: Option<f32>,
 }
 
 /// GPU engine class.

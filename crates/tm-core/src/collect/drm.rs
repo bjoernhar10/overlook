@@ -31,9 +31,15 @@ pub(crate) fn engine_class(name: &str) -> EngineClass {
     match name {
         "rcs" | "render" | "gfx" => EngineClass::Render,
         "ccs" | "compute" => EngineClass::Compute,
-        "bcs" | "copy" | "dma" | "blit" => EngineClass::Copy,
-        "vcs" | "video" | "dec" | "decode" => EngineClass::Video,
-        "vecs" | "video-enhance" | "enc" | "encode" => EngineClass::VideoEnhance,
+        "bcs" | "copy" | "dma" | "sdma" | "blit" => EngineClass::Copy,
+        "vcs" | "video" | "dec" | "decode" | "jpeg" | "vcn_dec" | "vcn_jpeg" | "uvd" => {
+            EngineClass::Video
+        }
+        "vecs" | "video-enhance" | "enc" | "enc_1" | "enc_2" | "encode" | "vcn_enc" | "vce" => {
+            EngineClass::VideoEnhance
+        }
+        other if other.starts_with("enc_") => EngineClass::VideoEnhance,
+        other if other.starts_with("dec_") => EngineClass::Video,
         other => EngineClass::Other(other.to_string()),
     }
 }
@@ -162,7 +168,9 @@ fn parse_fdinfo(text: &str) -> Option<(ClientKey, Client)> {
         } else if k.starts_with("drm-total-vram") {
             total = Some(total.unwrap_or(0) + parse_size(v).unwrap_or(0));
         } else if k == "drm-memory-vram" {
-            memory = parse_size(v);
+            if let Some(sz) = parse_size(v) {
+                memory = Some(memory.unwrap_or(0) + sz);
+            }
         }
     }
     let driver = driver?;

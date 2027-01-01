@@ -10,6 +10,7 @@ repository.workspace = true
 async-io = "2.7.0"
 futures-core = "0.3.34"
 libc = "0.2.192"
+libloading = "0.8"
 nix = { version = "0.32.0", default-features = false, features = ["signal", "process"] }
 serde.workspace = true
 serde_json.workspace = true

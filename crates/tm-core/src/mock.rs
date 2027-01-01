@@ -94,6 +94,11 @@ pub fn mock_snapshot() -> Snapshot {
             enc_pct: None,
             dec_pct: None,
             engines: None,
+            mem_clock_mhz: None,
+            gtt_used_bytes: None,
+            gtt_total_bytes: None,
+            fan_rpm: None,
+            fan_pct: None,
         }],
         fans: vec![FanStats {
             id: "fan:hwmon2/fan1".into(),
