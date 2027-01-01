@@ -1,0 +1,41 @@
+name: Flatpak Manifest Check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'packaging/flatpak/**'
+      - '.github/workflows/flatpak.yml'
+
+jobs:
+  validate-manifest:
+    name: Validate Flatpak Manifest & Metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-yaml desktop-file-utils appstream
+
+      - name: Validate manifest YAML and required fields
+        run: |
+          python3 - <<'PY'
+          import yaml
+          with open("packaging/flatpak/io.github.bjoernhar10.Overlook.yml") as f:
+              m = yaml.safe_load(f)
+          assert m["app-id"] == "io.github.bjoernhar10.Overlook", m["app-id"]
+          assert m["command"] == "overlook"
+          args = m["finish-args"]
+          assert "--talk-name=org.freedesktop.Flatpak" in args
+          assert "--system-talk-name=org.freedesktop.systemd1" in args
+          assert any(mod["name"] == "overlook" for mod in m["modules"])
+          print("Flatpak manifest valid:", m["app-id"])
+          PY
+
+      - name: Validate desktop entry and AppStream metainfo
+        run: |
+          desktop-file-validate packaging/linux/io.github.bjoernhar10.Overlook.desktop
+          appstreamcli validate --no-net packaging/linux/io.github.bjoernhar10.Overlook.metainfo.xml

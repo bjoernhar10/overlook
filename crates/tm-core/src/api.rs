@@ -117,6 +117,27 @@ impl Sampler {
             .name("tm-sampler".into())
             .spawn(move || {
                 let base = mock_snapshot();
+                if !mock && crate::flatpak::is_flatpak() {
+                    let initial = *bg.interval.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(mut client) = crate::flatpak::GathererClient::spawn_host(initial) {
+                        let mut last_interval = initial;
+                        while let Some(snapshot) = client.next_snapshot() {
+                            {
+                                let mut ring = bg.history.lock().unwrap_or_else(|e| e.into_inner());
+                                ring.push(Instant::now(), HistorySample::from(&snapshot));
+                            }
+                            if tx.send(snapshot).is_err() {
+                                return;
+                            }
+                            let cur = *bg.interval.lock().unwrap_or_else(|e| e.into_inner());
+                            if cur != last_interval {
+                                client.set_interval(cur);
+                                last_interval = cur;
+                            }
+                        }
+                        // Gatherer exited (e.g. host spawn permission revoked); fall back to local Collector.
+                    }
+                }
                 let mut collector = (!mock).then(crate::collect::Collector::new);
                 let mut tick: u64 = 0;
                 loop {
