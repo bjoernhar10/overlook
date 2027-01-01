@@ -1,0 +1,14 @@
+pos:	0
+flags:	0100002
+drm-driver:	xe
+drm-client-id:	9
+drm-pdev:	0000:03:00.0
+drm-resident-vram0:	262144 KiB
+drm-resident-vram1:	131072 KiB
+drm-cycles-rcs:	100
+drm-total-cycles-rcs:	1000
+drm-cycles-ccs:	200
+drm-total-cycles-ccs:	1000
+drm-engine-capacity-ccs:	4
+drm-cycles-bcs:	50
+drm-total-cycles-bcs:	1000

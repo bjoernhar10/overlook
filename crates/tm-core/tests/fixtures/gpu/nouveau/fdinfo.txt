@@ -1,0 +1,7 @@
+pos:	0
+flags:	0100002
+drm-driver:	nouveau
+drm-client-id:	2
+drm-pdev:	0000:0a:00.0
+drm-memory-vram:	65536 KiB
+drm-engine-render:	100000000 ns

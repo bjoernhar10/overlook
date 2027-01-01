@@ -1,17 +1,19 @@
-//! GPUs über /sys/class/drm/card*/device (AMD, Intel) bzw. nvidia-smi (NVIDIA).
+//! GPU collector via `/sys/class/drm/card*/device` (amdgpu, Intel xe/i915,
+//! Nouveau) and runtime NVML (`libnvidia-ml.so.1`) with `nvidia-smi` fallback.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+use super::procs::ProcGpu;
 use super::{
     debug_log, elapsed_secs, file_name, hwmon_dirs, link_name, list_dir, read_i64, read_trimmed,
     read_u64, SysRoot,
 };
 use crate::model::{GpuStats, GpuVendor};
 
-/// Bekannte PCI-Geräte-IDs (Vendor, Device) -> Name.
+/// Built-in fallback table for common GPU PCI IDs when `pci.ids` is absent.
 const KNOWN_GPUS: &[((u16, u16), &str)] = &[
     ((0x8086, 0xe20b), "Battlemage G21 (Arc B580)"),
     ((0x8086, 0xe20c), "Battlemage G21 (Arc B570)"),
@@ -23,9 +25,12 @@ const KNOWN_GPUS: &[((u16, u16), &str)] = &[
     ((0x1002, 0x744c), "Navi 31 (Radeon RX 7900 XTX)"),
     ((0x1002, 0x747e), "Navi 32 (Radeon RX 7800 XT)"),
     ((0x1002, 0x73bf), "Navi 21 (Radeon RX 6800 XT)"),
+    ((0x1002, 0x7590), "Navi 44 (Radeon RX 9060 XT)"),
+    ((0x1002, 0x7550), "Navi 48 (Radeon RX 9070 XT)"),
     ((0x10de, 0x2684), "AD102 (GeForce RTX 4090)"),
     ((0x10de, 0x2704), "AD103 (GeForce RTX 4080)"),
     ((0x10de, 0x2782), "AD104 (GeForce RTX 4070 Ti)"),
+    ((0x10de, 0x2b85), "GB202 (GeForce RTX 5090)"),
 ];
 
 fn parse_hex_id(s: &str) -> Option<u16> {
@@ -50,7 +55,12 @@ fn vendor_name(v: GpuVendor) -> &'static str {
     }
 }
 
-fn gpu_name(vendor: GpuVendor, vendor_id: u16, device_id: Option<u16>) -> String {
+fn gpu_name(
+    vendor: GpuVendor,
+    vendor_id: u16,
+    device_id: Option<u16>,
+    use_pci_ids: bool,
+) -> String {
     if let Some(dev) = device_id {
         if let Some((_, name)) = KNOWN_GPUS
             .iter()
@@ -58,15 +68,41 @@ fn gpu_name(vendor: GpuVendor, vendor_id: u16, device_id: Option<u16>) -> String
         {
             return (*name).to_string();
         }
+        if use_pci_ids {
+            if let Some(name) = super::pci_ids::lookup(vendor_id, dev) {
+                return name.to_string();
+            }
+        }
         return format!("{} GPU ({vendor_id:04x}:{dev:04x})", vendor_name(vendor));
     }
     format!("{} GPU", vendor_name(vendor))
 }
 
-/// card0, card1, ... aber keine Connector-Einträge wie card0-HDMI-A-1.
+/// Matches `card0`, `card1`, ... but excludes connector entries like `card0-HDMI-A-1`.
 fn is_card(name: &str) -> bool {
     name.strip_prefix("card")
         .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Parses the active clock (marked with `*`) from amdgpu `pp_dpm_sclk` / `pp_dpm_mclk`.
+/// Example line: `1: 1850Mhz *` -> `Some(1850)`.
+pub(crate) fn parse_pp_dpm_active_mhz(text: &str) -> Option<u32> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.ends_with('*') {
+            continue;
+        }
+        let body = trimmed.trim_end_matches('*').trim();
+        let after_colon = body.split_once(':').map_or(body, |(_, r)| r).trim();
+        let digits: String = after_colon
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(mhz) = digits.parse::<u32>() {
+            return Some(mhz);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,6 +117,8 @@ pub struct GpuCollector {
     idle: super::idle::IdleTracker,
     /// Device-wide busy percentage per GPU id from the last sample.
     pub(crate) device_busy: HashMap<String, f32>,
+    /// Per-process GPU metrics obtained from NVML on the last sample.
+    pub(crate) nvml_procs: HashMap<i32, ProcGpu>,
 }
 
 impl GpuCollector {
@@ -90,6 +128,7 @@ impl GpuCollector {
             energy: HashMap::new(),
             idle: super::idle::IdleTracker::default(),
             device_busy: HashMap::new(),
+            nvml_procs: HashMap::new(),
         }
     }
 
@@ -98,6 +137,9 @@ impl GpuCollector {
         let mut out = Vec::new();
         let mut nvidia_cards = Vec::new();
         self.device_busy.clear();
+        self.nvml_procs.clear();
+        let use_pci_ids = self.root.is_system();
+
         for card in list_dir(&drm) {
             let cname = file_name(&card);
             if !is_card(&cname) {
@@ -110,13 +152,15 @@ impl GpuCollector {
             };
             let device_id = read_trimmed(dev.join("device")).and_then(|s| parse_hex_id(&s));
             let vendor = vendor_of(vendor_id);
-            let pci = fs_pci_address(&dev).unwrap_or(cname.clone());
+            let pci = fs_pci_address(&dev)
+                .map(|p| normalize_pci(&p))
+                .unwrap_or(cname.clone());
             let id = format!("gpu:{pci}");
             let driver = link_name(dev.join("driver"));
 
             let mut g = GpuStats {
                 id: id.clone(),
-                name: gpu_name(vendor, vendor_id, device_id),
+                name: gpu_name(vendor, vendor_id, device_id, use_pci_ids),
                 vendor,
                 driver: driver.clone(),
                 util_pct: None,
@@ -128,14 +172,26 @@ impl GpuCollector {
                 enc_pct: None,
                 dec_pct: None,
                 engines: None,
+                mem_clock_mhz: None,
+                gtt_used_bytes: None,
+                gtt_total_bytes: None,
+                fan_rpm: None,
+                fan_pct: None,
             };
+
             match vendor {
                 GpuVendor::Amd => self.read_amd(&dev, &mut g, now),
-                // Intel device-wide busy is filled below from idle residency.
                 GpuVendor::Intel => self.read_intel(&card, &dev, driver.as_deref(), &mut g, now),
-                GpuVendor::Nvidia => nvidia_cards.push(out.len()),
-                GpuVendor::Other => {}
+                GpuVendor::Nvidia => {
+                    if driver.as_deref() == Some("nouveau") {
+                        self.read_nouveau(&dev, &mut g, now);
+                    } else {
+                        nvidia_cards.push(out.len());
+                    }
+                }
+                GpuVendor::Other => self.read_generic_hwmon(&dev, &mut g, now),
             }
+
             if vendor == GpuVendor::Intel {
                 let files = super::idle::residency_files(&card, &dev, driver.as_deref());
                 if let Some(b) = self.idle.sample(&files, now) {
@@ -148,14 +204,19 @@ impl GpuCollector {
                     }
                 }
             }
-            if vendor == GpuVendor::Nvidia {
-                // Werte kommen, falls möglich, von nvidia-smi.
-            }
             out.push(g);
         }
 
         if !nvidia_cards.is_empty() && self.root.is_system() {
-            if let Some(rows) = nvidia_smi() {
+            if let Some(nvml) = super::nvml::sample() {
+                for idx in &nvidia_cards {
+                    let pci = out[*idx].id.trim_start_matches("gpu:").to_ascii_lowercase();
+                    if let Some(dev) = nvml.devices.iter().find(|d| d.pci == pci) {
+                        dev.apply(&mut out[*idx]);
+                    }
+                }
+                self.nvml_procs = nvml.procs;
+            } else if let Some(rows) = nvidia_smi() {
                 for idx in nvidia_cards {
                     let pci = out[idx].id.trim_start_matches("gpu:").to_ascii_lowercase();
                     if let Some(row) = rows.iter().find(|r| r.pci == pci) {
@@ -172,6 +233,14 @@ impl GpuCollector {
         g.util_pct = read_u64(dev.join("gpu_busy_percent")).map(|v| (v as f32).clamp(0.0, 100.0));
         g.vram_used_bytes = read_u64(dev.join("mem_info_vram_used"));
         g.vram_total_bytes = read_u64(dev.join("mem_info_vram_total"));
+        g.gtt_used_bytes = read_u64(dev.join("mem_info_gtt_used"));
+        g.gtt_total_bytes = read_u64(dev.join("mem_info_gtt_total"));
+
+        g.clock_mhz =
+            read_trimmed(dev.join("pp_dpm_sclk")).and_then(|s| parse_pp_dpm_active_mhz(&s));
+        g.mem_clock_mhz =
+            read_trimmed(dev.join("pp_dpm_mclk")).and_then(|s| parse_pp_dpm_active_mhz(&s));
+
         for h in hwmon_dirs(dev) {
             if g.temp_c.is_none() {
                 g.temp_c = temp_by_label(&h, &["edge", "junction"]).or_else(|| first_temp(&h));
@@ -184,6 +253,34 @@ impl GpuCollector {
             if g.clock_mhz.is_none() {
                 g.clock_mhz = read_u64(h.join("freq1_input")).map(|hz| (hz / 1_000_000) as u32);
             }
+            if g.mem_clock_mhz.is_none() {
+                g.mem_clock_mhz = read_u64(h.join("freq2_input")).map(|hz| (hz / 1_000_000) as u32);
+            }
+            read_hwmon_fan(&h, g);
+        }
+        if g.power_w.is_none() {
+            g.power_w = self.energy_power(&g.id.clone(), dev, now);
+        }
+    }
+
+    fn read_nouveau(&mut self, dev: &Path, g: &mut GpuStats, now: Instant) {
+        self.read_generic_hwmon(dev, g, now);
+    }
+
+    fn read_generic_hwmon(&mut self, dev: &Path, g: &mut GpuStats, now: Instant) {
+        for h in hwmon_dirs(dev) {
+            if g.temp_c.is_none() {
+                g.temp_c = first_temp(&h);
+            }
+            if g.power_w.is_none() {
+                g.power_w = read_u64(h.join("power1_average"))
+                    .or_else(|| read_u64(h.join("power1_input")))
+                    .map(|uw| uw as f32 / 1_000_000.0);
+            }
+            if g.clock_mhz.is_none() {
+                g.clock_mhz = read_u64(h.join("freq1_input")).map(|hz| (hz / 1_000_000) as u32);
+            }
+            read_hwmon_fan(&h, g);
         }
         if g.power_w.is_none() {
             g.power_w = self.energy_power(&g.id.clone(), dev, now);
@@ -198,22 +295,18 @@ impl GpuCollector {
         g: &mut GpuStats,
         now: Instant,
     ) {
-        // VRAM: nur diskrete Karten haben lokalen Speicher. xe legt dafür aktuell
-        // keine Größen in sysfs ab; mögliche Pfade werden trotzdem geprüft.
-        // TODO: Fallback über drm-fdinfo (drm-resident-vram0 / drm-total-vram0),
-        // erfordert Leserechte auf /proc/<pid>/fdinfo aller DRM-Clients.
+        // VRAM: discrete Intel GPUs expose lmem (i915) or tile*/vram* (xe/multi-tile).
+        let (tile_used, tile_total) = sum_intel_tile_vram(dev);
         g.vram_total_bytes = first_u64(&[
             dev.join("mem_info_vram_total"),
-            dev.join("tile0/vram0/total_bytes"),
             dev.join("lmem_total_bytes"),
-        ]);
-        g.vram_used_bytes = first_u64(&[
-            dev.join("mem_info_vram_used"),
-            dev.join("tile0/vram0/used_bytes"),
-        ]);
+        ])
+        .or(tile_total);
+        g.vram_used_bytes =
+            first_u64(&[dev.join("mem_info_vram_used"), dev.join("lmem_used_bytes")]).or(tile_used);
 
-        // Takt: xe unter device/tile*/gt*/freq0/act_freq bzw. gt/gt*/freq0/act_freq,
-        // i915 unter gt_act_freq_mhz bzw. gt/gt0/rps_act_freq_mhz.
+        // Clocks: xe exposes device/tile*/gt*/freq0/act_freq or gt/gt*/freq0/act_freq;
+        // i915 exposes gt_act_freq_mhz or gt/gt*/rps_act_freq_mhz.
         let mut clocks = Vec::new();
         for base in [dev.to_path_buf(), card.to_path_buf()] {
             for tile in list_dir(&base) {
@@ -251,13 +344,14 @@ impl GpuCollector {
                     .or_else(|| read_u64(h.join("power1_input")))
                     .map(|uw| uw as f32 / 1_000_000.0);
             }
+            read_hwmon_fan(&h, g);
         }
         if g.power_w.is_none() {
             g.power_w = self.energy_power(&g.id.clone(), dev, now);
         }
     }
 
-    /// Leistung aus dem Energiezähler (energy*_input, bevorzugt Label "card").
+    /// Power derived from hwmon energy counters (`energy*_input`, preferring label `card`).
     fn energy_power(&mut self, id: &str, dev: &Path, now: Instant) -> Option<f32> {
         let mut energy = None;
         'outer: for h in hwmon_dirs(dev) {
@@ -299,6 +393,42 @@ impl GpuCollector {
         let dt = elapsed_secs(prev.at, now);
         let delta = uj.checked_sub(prev.microjoules)?;
         Some((delta as f64 / 1_000_000.0 / dt) as f32)
+    }
+}
+
+fn sum_intel_tile_vram(dev: &Path) -> (Option<u64>, Option<u64>) {
+    let mut used = 0u64;
+    let mut total = 0u64;
+    let mut has_used = false;
+    let mut has_total = false;
+    for tile in list_dir(dev) {
+        if !file_name(&tile).starts_with("tile") {
+            continue;
+        }
+        for sub in list_dir(&tile) {
+            if !file_name(&sub).starts_with("vram") {
+                continue;
+            }
+            if let Some(u) = read_u64(sub.join("used_bytes")) {
+                used += u;
+                has_used = true;
+            }
+            if let Some(t) = read_u64(sub.join("total_bytes")) {
+                total += t;
+                has_total = true;
+            }
+        }
+    }
+    (has_used.then_some(used), has_total.then_some(total))
+}
+
+fn read_hwmon_fan(h: &Path, g: &mut GpuStats) {
+    if g.fan_rpm.is_none() {
+        g.fan_rpm = read_u64(h.join("fan1_input")).map(|v| v as u32);
+    }
+    if g.fan_pct.is_none() {
+        g.fan_pct =
+            read_u64(h.join("pwm1")).map(|p| ((p as f32) / 255.0 * 100.0).clamp(0.0, 100.0));
     }
 }
 
@@ -355,10 +485,12 @@ struct NvidiaRow {
     mem_used: Option<u64>,
     mem_total: Option<u64>,
     clock: Option<u32>,
+    mem_clock: Option<u32>,
     power: Option<f32>,
     temp: Option<f32>,
     enc: Option<f32>,
     dec: Option<f32>,
+    fan_pct: Option<f32>,
 }
 
 impl NvidiaRow {
@@ -373,10 +505,12 @@ impl NvidiaRow {
         g.vram_used_bytes = self.mem_used;
         g.vram_total_bytes = self.mem_total;
         g.clock_mhz = self.clock;
+        g.mem_clock_mhz = self.mem_clock;
         g.power_w = self.power;
         g.temp_c = self.temp;
         g.enc_pct = self.enc;
         g.dec_pct = self.dec;
+        g.fan_pct = self.fan_pct;
     }
 }
 
@@ -384,8 +518,8 @@ fn num<T: std::str::FromStr>(s: &str) -> Option<T> {
     s.trim().parse().ok()
 }
 
-/// Normalisiert "00000000:03:00.0" zu "0000:03:00.0".
-fn normalize_pci(s: &str) -> String {
+/// Normalises `"00000000:03:00.0"` or `"0000:03:00.0"` to lowercase `"0000:03:00.0"`.
+pub(crate) fn normalize_pci(s: &str) -> String {
     let s = s.trim().to_ascii_lowercase();
     let parts: Vec<&str> = s.split(':').collect();
     if parts.len() == 3 {
@@ -412,10 +546,12 @@ fn parse_nvidia_csv(text: &str) -> Vec<NvidiaRow> {
                 mem_used: mib(4),
                 mem_total: mib(5),
                 clock: num(get(6)),
-                power: num(get(7)),
-                temp: num(get(8)),
-                enc: num(get(9)),
-                dec: num(get(10)),
+                mem_clock: num(get(7)),
+                power: num(get(8)),
+                temp: num(get(9)),
+                enc: num(get(10)),
+                dec: num(get(11)),
+                fan_pct: num(get(12)),
             }
         })
         .collect()
@@ -424,7 +560,7 @@ fn parse_nvidia_csv(text: &str) -> Vec<NvidiaRow> {
 fn nvidia_smi() -> Option<Vec<NvidiaRow>> {
     let out = Command::new("nvidia-smi")
         .args([
-            "--query-gpu=pci.bus_id,name,driver_version,utilization.gpu,memory.used,memory.total,clocks.gr,power.draw,temperature.gpu,utilization.encoder,utilization.decoder",
+            "--query-gpu=pci.bus_id,name,driver_version,utilization.gpu,memory.used,memory.total,clocks.gr,clocks.mem,power.draw,temperature.gpu,utilization.encoder,utilization.decoder,fan.speed",
             "--format=csv,noheader,nounits",
         ])
         .output();
@@ -435,5 +571,32 @@ fn nvidia_smi() -> Option<Vec<NvidiaRow>> {
             None
         }
         Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pp_dpm_active_clock() {
+        let sclk = "0: 500Mhz 
+1: 1850Mhz *
+2: 2450Mhz 
+";
+        assert_eq!(parse_pp_dpm_active_mhz(sclk), Some(1850));
+        assert_eq!(
+            parse_pp_dpm_active_mhz(
+                "0: 500Mhz
+"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn normalizes_pci_addresses() {
+        assert_eq!(normalize_pci("00000000:0A:00.0"), "0000:0a:00.0");
+        assert_eq!(normalize_pci("0000:03:00.0"), "0000:03:00.0");
     }
 }

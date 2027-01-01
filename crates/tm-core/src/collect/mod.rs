@@ -12,6 +12,8 @@ pub mod gpu;
 pub mod idle;
 pub mod mem;
 pub mod net;
+pub mod nvml;
+pub mod pci_ids;
 pub mod privread;
 pub mod procs;
 pub mod xe_mem;
@@ -106,7 +108,20 @@ impl Collector {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let mut gpus = self.gpu.sample(now);
-        let (processes, drm_totals) = self.procs.sample(now);
+        let (mut processes, drm_totals) = self.procs.sample(now);
+        // Merge per-process NVIDIA metrics from NVML when present.
+        if !self.gpu.nvml_procs.is_empty() {
+            for p in &mut processes {
+                if let Some(nv) = self.gpu.nvml_procs.get(&p.pid) {
+                    if let Some(pct) = nv.gpu_pct {
+                        p.gpu_pct = Some(p.gpu_pct.map_or(pct, |cur| cur.max(pct)));
+                    }
+                    if let Some(mem) = nv.gpu_mem_bytes {
+                        p.gpu_mem_bytes = Some(p.gpu_mem_bytes.unwrap_or(0) + mem);
+                    }
+                }
+            }
+        }
         // GPU utilisation:
         // - device-wide busy from idle residency (xe, i915) or gpu_busy_percent (amdgpu)
         // - per engine class from DRM fdinfo clients, matched by drm-pdev

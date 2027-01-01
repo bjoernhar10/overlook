@@ -40,9 +40,14 @@ pub(crate) fn residency_files(card: &Path, dev: &Path, driver: Option<&str>) -> 
             }
         }
         Some("i915") => {
-            let mut candidates = vec![card.join("power/rc6_residency_ms")];
-            for gt in list_dir(card.join("gt")) {
-                candidates.push(gt.join("rc6_residency_ms"));
+            let mut candidates = vec![
+                card.join("power/rc6_residency_ms"),
+                dev.join("power/rc6_residency_ms"),
+            ];
+            for base in [card, dev] {
+                for gt in list_dir(base.join("gt")) {
+                    candidates.push(gt.join("rc6_residency_ms"));
+                }
             }
             for f in candidates {
                 if f.is_file() && !out.contains(&f) {
