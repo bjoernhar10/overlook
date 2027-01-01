@@ -1,110 +1,103 @@
 # Overlook
 
-A clean task manager for Linux (Arch Linux, KDE Plasma) with performance views for CPU, RAM, disks, network, GPUs and fans, plus management of processes and systemd services. The user interface is built with GTK4.
+A clean, low-overhead open-source task manager for Linux with performance views for CPU, memory, disks, network, multi-vendor GPUs and fans, plus management of processes, autostart entries, and systemd services. Built in Rust with a GTK4 / libadwaita user interface.
 
-## Layout
+## Features
 
-| Crate | Purpose | Owner |
-| --- | --- | --- |
-| `crates/tm-core` | Models, data collection, process and service actions (backend) | Paul |
-| `crates/tm-cli` | Command-line output of measurements as JSON (backend) | Paul |
-| `crates/tm-helper` | Privileged actions via pkexec/polkit (backend) | Paul |
-| `crates/tm-ui` | GTK4 user interface | Lukas |
+- **Performance monitoring**: CPU (total & per-thread, frequency, temperature), memory & swap, per-disk throughput & busy %, per-interface network rates (including WireGuard/Tailscale), multi-GPU telemetry, and hwmon fans.
+- **Multi-vendor GPU support**: AMD (`amdgpu`), NVIDIA (dynamic runtime NVML with `nvidia-smi` fallback), Nouveau, and Intel (`xe` & `i915`) with per-engine utilisation (`Render`, `Compute`, `Copy`, `Video`, `VideoEnhance`) and runtime-suspend protection (never wakes a sleeping dGPU).
+- **Processes & apps**: process tree, cgroup-based app grouping (Flatpak, Snap, GNOME/KDE/Plasma scopes, systemd template services), PSS memory accounting, per-process disk I/O and GPU usage/VRAM, detailed process inspection (cmdline, exe, cwd, open files, TCP/UDP sockets), SIGTERM/SIGKILL, and priority (`nice`) changes via polkit.
+- **Systemd services & autostart**: system and user units (services, sockets, timers) over D-Bus with start/stop/restart/enable/disable, plus XDG & systemd user autostart management.
+- **Time-based history & adjustable intervals**: 1 / 5 / 15 minute ring buffer with runtime-adjustable sampling interval (`250 ms` to `10 s`).
+- **Flatpak-ready**: automatic sandbox detection (`is_flatpak()`) with a host-side NDJSON gatherer (`flatpak-spawn --host overlook-cli gather --stream`).
+- **Low self-overhead**: buffer reuse, `(pid, starttime)` metadata caching, staggered/change-triggered PSS reads, and `/dev/dri/` fd pre-filtering.
 
-The public interface between backend and UI is in `crates/tm-core/src/api.rs`. `Sampler::start` keeps a time-based 15-minute ring buffer of device-level samples (`M1`, `M5`, `M15`) and supports runtime-adjustable intervals (`250 ms` to `10 s`). Values that the hardware or driver does not provide are `None`.
+## GPU Support Matrix
 
-The backend provides real measurements, process and systemd data, and performs actions. With `--mock`, `overlook-cli` prints sample data.
+| Vendor / Driver | Device Busy | Per-Engine Utilisation | VRAM / GTT | Clocks / Power / Temp / Fan | Per-Process GPU & VRAM | Runtime PM Safe | Verification Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Intel `xe`** (Arc Battlemage / multi-tile) | `gtidle/idle_residency_ms` (per-GT max) | DRM fdinfo `drm-cycles-*` / `drm-total-cycles-*` (capacity-adjusted) | `DRM_XE_DEVICE_QUERY_MEM_REGIONS` ioctl + `tile*/vram*` | `freq0/act_freq`, hwmon energy delta / temp / fan | DRM fdinfo (own procs; others via opt-in helper) | Yes (`runtime_status`) | Fixture-tested (live Arc B580 check pending) |
+| **Intel `i915`** (integrated & Alchemist) | `rc6_residency_ms` (per-GT max) | DRM fdinfo `drm-engine-*` (ns) | `lmem_total_bytes` / `lmem_used_bytes` | `gt_act_freq_mhz` / `rps_act_freq_mhz`, hwmon energy / temp / fan | DRM fdinfo | Yes (`runtime_status`) | Fixture-tested |
+| **AMD `amdgpu`** | `gpu_busy_percent` | DRM fdinfo `gfx`, `compute`, `dma`, `dec`, `enc`, `enc_1`, `jpeg` (ns) | `mem_info_vram_*` & `mem_info_gtt_*` | `pp_dpm_sclk` / `pp_dpm_mclk`, hwmon power / temp / fan | DRM fdinfo (`drm-memory-vram`) | Yes (`runtime_status`) | Fixture-tested |
+| **NVIDIA (proprietary)** | NVML `nvmlDeviceGetUtilizationRates` (`nvidia-smi` fallback) | NVML graphics, encoder, decoder | NVML `nvmlDeviceGetMemoryInfo` | NVML graphics/mem clocks, power, temp, fan % & RPM | NVML `GetProcessUtilization` + running compute/graphics procs | Yes (skips NVML if suspended) | Unit-tested (no build-time CUDA dep; live GPU check pending) |
+| **NVIDIA `nouveau`** | DRM fdinfo | DRM fdinfo (generic) | DRM fdinfo (`drm-memory-vram`) | hwmon temp / power / fan | DRM fdinfo | Yes (`runtime_status`) | Fixture-tested |
 
-## Measurements
+> **Note:** `amdgpu` `pcie_bw` is intentionally never read because the kernel blocks for ~1 s per read.
 
-- Rates (CPU utilisation, bytes per second, disk busy time) refer to the previous sample. On the first sample they are `None`, not 0.
-- Process CPU % is the share of the whole CPU: 100 % means all logical threads of the CPU are busy (Windows Task Manager style). A single fully busy thread on a 16-thread CPU shows 6.25 %. `top` and `htop` instead use 100 % per thread by default.
-- Process memory is the proportional set size (PSS) from `/proc/<pid>/smaps_rollup` when readable, otherwise the resident set size (RSS). PSS splits shared pages between the processes that share them, so summing it over an app group does not count shared pages twice.
-- Process disk I/O and per-process GPU data of other users' processes cannot be read by a normal user. They are `None` unless privileged reads are enabled (see below).
-- Network rates are bytes per second.
-- GPU utilisation: for Intel `xe` and `i915` the device-wide value comes from idle residency (`gtidle/idle_residency_ms`, `rc6_residency_ms`); per engine class values come from DRM fdinfo (`drm-cycles-*` for `xe`, `drm-engine-*` for others). The device total is the maximum across engine classes. AMD uses `gpu_busy_percent`.
-- GPU VRAM of `xe` devices is read with the `DRM_XE_DEVICE_QUERY_MEM_REGIONS` ioctl on the DRM device node.
+## Self-Overhead Benchmarks
 
-### Privileged reads (opt-in)
+Measured with `overlook-cli bench` (release build, after warmup):
 
-`tm_core::procs::enable_privileged_reads()` starts `pkexec /usr/lib/overlook/tm-helper read-procs`. polkit asks once for the administrator password (action `io.github.bjoernhar10.overlook.read-procs`). The helper is read-only, accepts no paths or other arguments, and reports `/proc/<pid>/io` and the DRM fdinfo of all processes. It exits when the backend closes its stdin. `disable_privileged_reads()` stops it. Without this, unreadable values stay `None`.
+| Workload | Mean ms/tick | CPU% @ 1 s | RSS (start → end) |
+| --- | --- | --- | --- |
+| Synthetic (500 procs, 16 fds each, 10 DRM, 600-tick ~10 min soak) | 15.53 ms | 1.56 % | 4740 → 4740 KiB (**0 KiB delta**) |
+| Live Linux host (~285 procs, 30 ticks) | 16.99 ms | 1.67 % | 4444 KiB |
 
-## Workflow
+## Workspace Layout
 
-- Backend: branch `feat/core`
-- UI: branch `feat/ui`
-- Everyone works only in their own crates. Changes go to `main` only through a pull request after mutual review.
+| Crate | Purpose |
+| --- | --- |
+| `crates/tm-core` | Data models, collectors, process/service/autostart actions, Flatpak gatherer client |
+| `crates/tm-cli` | CLI JSON output, `gather --stream` host gatherer, `bench` benchmark subcommand |
+| `crates/tm-helper` | Minimal privileged helper invoked via `pkexec` / polkit (`kill`, `renice`, `read-procs`) |
+| `crates/tm-ui` | GTK4 / libadwaita user interface |
 
-## Build and installation
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for backend architecture details.
 
-On Arch Linux the build needs:
+## Measurements & Conventions
+
+- **First tick**: Rates (CPU %, bytes/s, disk busy %, GPU deltas) require two samples and are `None` on the first tick, never fake `0`.
+- **Process CPU %**: Share of the whole CPU (`100 %` = all logical threads busy, Windows Task Manager style).
+- **Process memory**: Proportional Set Size (PSS) from `/proc/<pid>/smaps_rollup` when readable, falling back to RSS.
+- **Unreadable processes**: Disk I/O and DRM fdinfo of other users' processes stay `None` unless opt-in privileged reads are enabled via `tm_core::procs::enable_privileged_reads()` (polkit action `io.github.bjoernhar10.overlook.read-procs`).
+- **Units in API**: Memory/VRAM in bytes, disk and network rates in bytes/s, temperatures in °C, power in W, clocks in MHz.
+
+## Build & Installation
+
+### Native packages
+
+Pre-built `.deb` (Ubuntu 24.04+ / Debian trixie), `.rpm` (Fedora 41+), and Arch `.pkg.tar.zst` packages are built in CI.
+
+On Arch Linux, build dependencies are:
 
 ```sh
 sudo pacman -S --needed base-devel rust cargo gtk4 libadwaita polkit systemd-libs
 ```
 
-Release build in the repository root:
+Release build:
 
 ```sh
 cargo build --release --locked --workspace
 ```
 
-The backend can also be built without the user interface:
+Backend-only build:
 
 ```sh
 cargo build --release --locked -p tm-core -p tm-cli -p tm-helper
 ```
 
-Manual installation of the backend:
+### Flatpak
 
-```sh
-sudo install -Dm755 target/release/tm-cli /usr/bin/overlook-cli
-sudo install -Dm755 target/release/tm-helper /usr/lib/overlook/tm-helper
-sudo install -Dm644 packaging/polkit/io.github.bjoernhar10.overlook.policy \
-  /usr/share/polkit-1/actions/io.github.bjoernhar10.overlook.policy
-sudo install -Dm644 packaging/linux/io.github.bjoernhar10.Overlook.desktop \
-  /usr/share/applications/io.github.bjoernhar10.Overlook.desktop
-```
+See [packaging/flatpak/README.md](packaging/flatpak/README.md) for manifest details, `cargo-sources.json` generation, host gatherer architecture, and known sandbox limitations (e.g. polkit policies cannot be installed from inside Flatpak).
 
-The helper must be installed at `/usr/lib/overlook/tm-helper` and owned by root.
-It is started through `pkexec`; the polkit policy refers to exactly this path
-through `org.freedesktop.policykit.exec.path`. The helper itself does not need a
-setuid bit. Only debug and test builds honour the environment variable
-`TM_HELPER_PATH`; release builds always use the fixed path.
-
-With the user interface included, `target/release/tm-ui` is additionally installed as `/usr/bin/overlook`.
-
-Build and install the Arch package:
-
-```sh
-cd packaging/arch
-makepkg -si
-```
-
-The PKGBUILD downloads the repository at tag `v$pkgver` and needs the user interface `crates/tm-ui`.
-
-## Development
+## CLI Examples
 
 ```sh
 cargo run -p tm-cli -- --mock
-cargo run -p tm-cli -- --services system
-cargo run -p tm-cli -- --services user
-cargo run -p tm-cli -- proc $
+cargo run -p tm-cli -- --procs
+cargo run -p tm-cli -- proc $$
 cargo run -p tm-cli -- autostart
 cargo run -p tm-cli -- history --window 5m
-
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo run -p tm-cli -- --services system
+cargo run -p tm-cli -- gather --stream --interval-ms 1000 --count 3
+cargo run --release -p tm-cli -- bench --procs 500 --ticks 50
 ```
 
-The fixture `crates/tm-core/fixtures/snapshot.json` can be regenerated with:
+## Future Roadmap (Backend)
 
-```sh
-cargo run -q -p tm-cli -- --mock > crates/tm-core/fixtures/snapshot.json
-```
-
-The fixture `crates/tm-core/fixtures/units.json` contains the sample units from the system and user scopes from `mock_units`, one after the other as a JSON list.
+- **Per-process network bandwidth**: Intentionally out of scope for now because accurate per-socket byte accounting on Linux requires eBPF (`sock_ops` / `kprobe`) or netlink/cgroup hooks with elevated privileges. Open TCP/UDP sockets per process are already available via `procs::sockets(pid)`.
+- **Hardware-verified live measurements**: Live validation on Intel Arc B580 (`xe`), AMD RDNA3/4 (`amdgpu`), and NVIDIA NVML GPUs.
+- **Additional sensors**: SMART disk health, battery/AC power status, and zram compression ratios.
 
 ## License
 

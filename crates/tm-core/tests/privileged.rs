@@ -67,6 +67,27 @@ fn privileged_actions_map_pkexec_exit_codes_and_signals() {
         Err(ActionError::Other("refused".into()))
     );
 
+    // Renice via pkexec + validation checks
+    set_code("0");
+    assert_eq!(procs::set_nice_privileged(4242, -5), Ok(()));
+    assert_eq!(args(), format!("{helper} renice 4242 -5"));
+    assert!(matches!(
+        procs::set_nice_privileged(4242, -21),
+        Err(ActionError::Other(_))
+    ));
+    assert!(matches!(
+        procs::set_nice_privileged(4242, 20),
+        Err(ActionError::Other(_))
+    ));
+    assert_eq!(
+        procs::set_nice_privileged(1, 5),
+        Err(ActionError::Other("refused".into()))
+    );
+    assert_eq!(
+        procs::set_nice_privileged(2, 5),
+        Err(ActionError::Other("refused".into()))
+    );
+
     std::env::set_var("PATH", old_path);
     std::env::remove_var("TM_HELPER_PATH");
     fs::remove_dir_all(&dir).unwrap();
