@@ -24,6 +24,8 @@ const USAGE: &str = "Usage:
   overlook-cli --start <unit> [--user]    Start a service (without --user: system scope)
   overlook-cli --stop <unit> [--user]     Stop a service
   overlook-cli --restart <unit> [--user]  Restart a service
+  overlook-cli gather --stream [--interval-ms MS] [--count N]
+                                     Emit NDJSON snapshots on stdout (host gatherer for Flatpak)
   overlook-cli bench [--ticks N] [--procs N] [--live]
                                      Benchmark sampling tick overhead (synthetic or live)
   overlook-cli --help                Print this help";
@@ -63,6 +65,10 @@ enum Output {
         action: ServiceAction,
         name: String,
         scope: ServiceScope,
+    },
+    Gather {
+        interval_ms: u64,
+        count: Option<usize>,
     },
     Bench {
         ticks: usize,
@@ -149,6 +155,41 @@ fn parse_history(args: &[&str]) -> Result<Output, String> {
     })
 }
 
+fn parse_gather(args: &[&str]) -> Result<Output, String> {
+    let mut stream = false;
+    let mut interval_ms: u64 = 1000;
+    let mut count: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--stream" => stream = true,
+            "--interval-ms" => {
+                i += 1;
+                let v = args.get(i).ok_or("--interval-ms requires milliseconds")?;
+                interval_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid interval '{v}'"))?;
+            }
+            "--count" => {
+                i += 1;
+                let v = args.get(i).ok_or("--count requires a positive integer")?;
+                let n = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("Invalid count '{v}'"))?;
+                count = Some(n);
+            }
+            other => return Err(format!("Invalid gather argument: {other}")),
+        }
+        i += 1;
+    }
+    if !stream {
+        return Err("gather requires --stream".into());
+    }
+    Ok(Output::Gather { interval_ms, count })
+}
+
 fn parse_bench(args: &[&str]) -> Result<Output, String> {
     let mut ticks: usize = 50;
     let mut procs: usize = 500;
@@ -209,6 +250,7 @@ fn parse(args: &[String]) -> Result<Output, String> {
             });
         }
         ["history", rest @ ..] => return parse_history(rest),
+        ["gather", rest @ ..] => return parse_gather(rest),
         ["bench", rest @ ..] => return parse_bench(rest),
         ["--term", pid] => return Ok(Output::Term(parse_pid(pid)?)),
         ["--kill", pid] => return Ok(Output::Kill(parse_pid(pid)?)),
@@ -302,6 +344,10 @@ fn run() -> Result<String, (u8, String)> {
     let output = parse(&args).map_err(|e| (2, format!("{e}\n\n{USAGE}")))?;
     let json = match output {
         Output::Help => return Ok(USAGE.to_owned()),
+        Output::Gather { interval_ms, count } => {
+            run_gather_stream(interval_ms, count).map_err(|e| (1, e))?;
+            return Ok(String::new());
+        }
         Output::Bench { ticks, procs, live } => {
             let report = run_bench(ticks, procs, live).map_err(|e| (1, e))?;
             serde_json::to_string_pretty(&report)
@@ -609,4 +655,53 @@ fn run_bench(ticks: usize, n_procs: usize, live: bool) -> Result<serde_json::Val
         "cpu_pct_at_1s": (cpu_pct_at_1s * 1000.0).round() / 1000.0,
         "rss_kib": rss_kib,
     }))
+}
+
+fn run_gather_stream(interval_ms: u64, count: Option<usize>) -> Result<(), String> {
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tm_core::collect::Collector;
+
+    let clamp_ms = |ms: u64| Sampler::clamp_interval(Duration::from_millis(ms)).as_millis() as u64;
+    let shared_ms = Arc::new(AtomicU64::new(clamp_ms(interval_ms)));
+
+    // Listen for optional runtime interval updates ("interval <ms>") on stdin.
+    let bg_ms = Arc::clone(&shared_ms);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines().map_while(Result::ok) {
+            if let Some(rest) = line.trim().strip_prefix("interval ") {
+                if let Ok(ms) = rest.trim().parse::<u64>() {
+                    bg_ms.store(clamp_ms(ms), Ordering::Relaxed);
+                }
+            }
+        }
+    });
+
+    let mut collector = Collector::new();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut emitted = 0usize;
+
+    loop {
+        let started = Instant::now();
+        let snap = collector.sample();
+        let line = serde_json::to_string(&snap).map_err(|e| e.to_string())?;
+        if writeln!(out, "{line}").is_err() || out.flush().is_err() {
+            break;
+        }
+        emitted += 1;
+        if let Some(max) = count {
+            if emitted >= max {
+                break;
+            }
+        }
+        let target = Duration::from_millis(shared_ms.load(Ordering::Relaxed));
+        if let Some(rest) = target.checked_sub(started.elapsed()) {
+            std::thread::sleep(rest);
+        }
+    }
+    Ok(())
 }

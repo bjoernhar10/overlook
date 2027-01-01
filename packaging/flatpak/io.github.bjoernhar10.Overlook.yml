@@ -1,0 +1,42 @@
+app-id: io.github.bjoernhar10.Overlook
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: overlook
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --filesystem=/sys:ro
+  # Required to launch the host-side gatherer (overlook-cli gather --stream)
+  # so host /proc, /sys, and GPU telemetry are visible outside the PID namespace.
+  - --talk-name=org.freedesktop.Flatpak
+  # Host systemd system and user unit management via D-Bus.
+  - --system-talk-name=org.freedesktop.systemd1
+  - --talk-name=org.freedesktop.systemd1
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/overlook/cargo
+
+modules:
+  - name: overlook
+    buildsystem: simple
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline build --release -p tm-ui -p tm-cli -p tm-helper
+      - install -Dm755 target/release/tm-ui /app/bin/overlook
+      - install -Dm755 target/release/tm-cli /app/bin/overlook-cli
+      - install -Dm755 target/release/tm-helper /app/libexec/overlook/tm-helper
+      - install -Dm644 packaging/linux/io.github.bjoernhar10.Overlook.desktop /app/share/applications/io.github.bjoernhar10.Overlook.desktop
+      - install -Dm644 packaging/linux/io.github.bjoernhar10.Overlook.metainfo.xml /app/share/metainfo/io.github.bjoernhar10.Overlook.metainfo.xml
+      - install -Dm644 packaging/icons/hicolor/scalable/apps/io.github.bjoernhar10.Overlook.svg /app/share/icons/hicolor/scalable/apps/io.github.bjoernhar10.Overlook.svg
+      - install -Dm644 packaging/icons/hicolor/symbolic/apps/io.github.bjoernhar10.Overlook-symbolic.svg /app/share/icons/hicolor/symbolic/apps/io.github.bjoernhar10.Overlook-symbolic.svg
+    sources:
+      - type: dir
+        path: ../..
+      - cargo-sources.json
