@@ -6,9 +6,7 @@
   <vendor>Overlook</vendor>
   <action id="io.github.bjoernhar10.overlook.kill">
     <description>End a process of another user</description>
-    <description xml:lang="de">Einen Prozess eines anderen Benutzers beenden</description>
     <message>Authentication is required to end a process of another user</message>
-    <message xml:lang="de">Zum Beenden eines Prozesses eines anderen Benutzers ist eine Authentifizierung erforderlich</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
@@ -16,6 +14,18 @@
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/overlook/tm-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">kill</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+  <action id="io.github.bjoernhar10.overlook.renice">
+    <description>Change the priority of a process</description>
+    <message>Authentication is required to change the priority of a process</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/overlook/tm-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">renice</annotate>
     <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
   </action>
   <action id="io.github.bjoernhar10.overlook.read-procs">

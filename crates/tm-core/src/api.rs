@@ -1,46 +1,118 @@
-//! Öffentliche Schnittstelle für tm-ui und tm-cli.
+//! Public API for tm-ui and tm-cli.
 //!
-//! Alle Funktionen sind derzeit synchron bzw. threadbasiert und benötigen keine
-//! Async-Runtime. Sampler::spawn liefert echte Messwerte, spawn_mock Beispieldaten.
+//! All functions are synchronous or thread-based and do not require an async
+//! runtime. [Sampler::start] / [Sampler::spawn] deliver real system metrics;
+//! [Sampler::start_mock] / [Sampler::spawn_mock] deliver sample data.
 
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::history::HistoryRing;
 use crate::mock::mock_snapshot;
-use crate::model::Snapshot;
+use crate::model::{HistorySample, HistoryWindow, Snapshot};
 
-/// Regelmäßige Erfassung von Hardware- und Prozessdaten.
-pub struct Sampler;
+struct SamplerShared {
+    interval: Mutex<Duration>,
+    wake: Condvar,
+    history: Mutex<HistoryRing>,
+}
+
+/// Handle to a background sampler thread that periodically collects hardware
+/// and process metrics and maintains a 15-minute device-level history buffer.
+#[derive(Clone)]
+pub struct Sampler {
+    shared: Arc<SamplerShared>,
+}
 
 impl Sampler {
-    /// Startet einen Hintergrund-Thread und liefert sofort den ersten [Snapshot],
-    /// danach jeweils einen pro interval. Empfohlen ist eine Sekunde;
-    /// ein Intervall von 0 wird auf 1 ms angehoben.
+    /// Minimum allowed runtime sampling interval (250 ms).
+    pub const MIN_INTERVAL: Duration = Duration::from_millis(250);
+    /// Maximum allowed runtime sampling interval (10 s).
+    pub const MAX_INTERVAL: Duration = Duration::from_secs(10);
+
+    /// Clamps a duration into the supported runtime interval range (250 ms..=10 s).
+    pub fn clamp_interval(interval: Duration) -> Duration {
+        interval.clamp(Self::MIN_INTERVAL, Self::MAX_INTERVAL)
+    }
+
+    /// Starts a background sampler thread for the running system and returns a
+    /// [Sampler] control handle alongside the [Snapshot] receiver.
     ///
-    /// Der Thread endet, sobald der Empfänger verworfen wird. Liest der Empfänger
-    /// zu langsam, wartet der Thread (begrenzter Kanal mit 4 Snapshots).
+    /// The interval is clamped to [Self::MIN_INTERVAL]..=[Self::MAX_INTERVAL] and
+    /// can be changed at runtime via [Sampler::set_interval]. Device-level samples
+    /// are recorded in a time-based 15-minute ring buffer queryable via
+    /// [Sampler::history].
     ///
-    /// Liefert echte Messwerte des laufenden Systems. Raten (CPU-Auslastung,
-    /// Byte/s, busy_pct) beziehen sich auf den vorherigen Tick; der erste Tick
-    /// liefert deshalb Raten von 0. Prozesse sind echte Prozessdaten.
-    /// Fehler einzelner Collectoren lassen das betroffene Feld leer bzw. None.
-    /// Für Beispieldaten siehe [Sampler::spawn_mock].
-    /// Den Verlauf (z. B. 60 Sekunden) speichert die UI selbst; Geräte werden über
-    /// ihre stabile ID zugeordnet.
+    /// The thread exits as soon as the receiver is dropped.
+    pub fn start(interval: Duration) -> (Self, Receiver<Snapshot>) {
+        Self::start_with(Self::clamp_interval(interval), false)
+    }
+
+    /// Like [Sampler::start], but delivers varying mock snapshots without reading
+    /// real hardware.
+    pub fn start_mock(interval: Duration) -> (Self, Receiver<Snapshot>) {
+        Self::start_with(Self::clamp_interval(interval), true)
+    }
+
+    /// Backwards-compatible convenience wrapper that returns only the [Snapshot]
+    /// receiver. An interval of 0 is raised to 1 ms.
     pub fn spawn(interval: Duration) -> Receiver<Snapshot> {
-        Self::spawn_with(interval, false)
+        Self::start_with(interval.max(Duration::from_millis(1)), false).1
     }
 
-    /// Wie [Sampler::spawn], liefert aber den Mock-Snapshot mit leicht
-    /// veränderten Werten, damit sich Graphen ohne echte Hardware bewegen.
+    /// Backwards-compatible convenience wrapper for mock snapshots that returns
+    /// only the [Snapshot] receiver.
     pub fn spawn_mock(interval: Duration) -> Receiver<Snapshot> {
-        Self::spawn_with(interval, true)
+        Self::start_with(interval.max(Duration::from_millis(1)), true).1
     }
 
-    fn spawn_with(interval: Duration, mock: bool) -> Receiver<Snapshot> {
+    /// Adjusts the sampling interval at runtime. The value is clamped to
+    /// [Self::MIN_INTERVAL]..=[Self::MAX_INTERVAL] (250 ms..=10 s).
+    ///
+    /// Wakes the sampler thread immediately if it is sleeping so shortening the
+    /// interval takes effect without waiting for the previous period.
+    pub fn set_interval(&self, interval: Duration) {
+        let clamped = Self::clamp_interval(interval);
+        let mut guard = self
+            .shared
+            .interval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = clamped;
+        self.shared.wake.notify_all();
+    }
+
+    /// Returns the currently configured sampling interval.
+    pub fn interval(&self) -> Duration {
+        *self
+            .shared
+            .interval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns device-level samples recorded within the requested [HistoryWindow]
+    /// (last 1, 5, or 15 minutes), ordered oldest first.
+    pub fn history(&self, window: HistoryWindow) -> Vec<HistorySample> {
+        let now = Instant::now();
+        let guard = self
+            .shared
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.window(now, window)
+    }
+
+    fn start_with(interval: Duration, mock: bool) -> (Self, Receiver<Snapshot>) {
         let (tx, rx) = mpsc::sync_channel(4);
-        let interval = interval.max(Duration::from_millis(1));
+        let shared = Arc::new(SamplerShared {
+            interval: Mutex::new(interval),
+            wake: Condvar::new(),
+            history: Mutex::new(HistoryRing::new()),
+        });
+        let bg = Arc::clone(&shared);
         thread::Builder::new()
             .name("tm-sampler".into())
             .spawn(move || {
@@ -62,17 +134,34 @@ impl Sampler {
                             snapshot
                         }
                     };
+                    {
+                        let mut ring = bg.history.lock().unwrap_or_else(|e| e.into_inner());
+                        ring.push(Instant::now(), HistorySample::from(&snapshot));
+                    }
                     if tx.send(snapshot).is_err() {
                         break;
                     }
                     tick = tick.wrapping_add(1);
-                    if let Some(rest) = interval.checked_sub(started.elapsed()) {
-                        thread::sleep(rest);
+                    let mut guard = bg.interval.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        let target = *guard;
+                        let elapsed = started.elapsed();
+                        let Some(rest) = target.checked_sub(elapsed) else {
+                            break;
+                        };
+                        let (next_guard, timeout) = bg
+                            .wake
+                            .wait_timeout(guard, rest)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                        if timeout.timed_out() {
+                            break;
+                        }
                     }
                 }
             })
             .expect("could not start the sampler thread");
-        rx
+        (Self { shared }, rx)
     }
 }
 
@@ -129,7 +218,7 @@ fn vary(s: &mut Snapshot, tick: u64) {
     }
 }
 
-/// Aktionen auf Prozessen.
+/// Process inspection and control actions.
 pub mod procs {
     use std::process::Command;
 
@@ -139,15 +228,17 @@ pub mod procs {
 
     use crate::error::ActionError;
 
-    /// Standardpfad des Helpers, wie von der polkit-Policy (exec.path) erwartet.
+    pub use crate::proc_details::{details, details_in, sockets, sockets_in};
+
+    /// Default path of the privileged helper as expected by the polkit policy (exec.path).
     pub const DEFAULT_HELPER_PATH: &str = "/usr/lib/overlook/tm-helper";
 
-    /// Signal für das Beenden eines Prozesses.
+    /// Signal used to end a process.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum KillSignal {
-        /// SIGTERM: reguläres Beenden.
+        /// SIGTERM: graceful termination.
         Term,
-        /// SIGKILL: sofortiges Beenden.
+        /// SIGKILL: immediate termination.
         Kill,
     }
 
@@ -162,9 +253,9 @@ pub mod procs {
 
     const PF_KTHREAD: u64 = 0x0020_0000;
 
-    /// Prüft anhand von /proc/<pid>/stat, ob der Prozess ein Kernel-Thread ist:
-    /// kthreadd (PID 2), Elternprozess 2 oder gesetztes PF_KTHREAD.
-    /// Nicht lesbare oder fehlende Dateien gelten nicht als Kernel-Thread.
+    /// Checks via `/proc/<pid>/stat` whether the process is a kernel thread:
+    /// kthreadd (PID 2), child of PID 2, or PF_KTHREAD set.
+    /// Unreadable or missing files are not treated as kernel threads.
     pub(crate) fn is_kernel_thread(pid: i32) -> bool {
         if pid == 2 {
             return true;
@@ -181,9 +272,22 @@ pub mod procs {
         ppid == Some(2) || flags & PF_KTHREAD != 0
     }
 
-    /// PID 1 (init), der eigene Prozess und Kernel-Threads werden nie beendet.
+    /// PID 1 (init), the current process, and kernel threads are never terminated.
     fn check_pid(pid: i32) -> Result<(), ActionError> {
         if pid <= 1 || pid == std::process::id() as i32 || is_kernel_thread(pid) {
+            return Err(ActionError::Other("refused".into()));
+        }
+        Ok(())
+    }
+
+    /// Strict validation for renice: PID > 1, not a kernel thread, nice in -20..=19.
+    fn check_renice(pid: i32, nice: i32) -> Result<(), ActionError> {
+        if !(-20..=19).contains(&nice) {
+            return Err(ActionError::Other(
+                "nice value must be between -20 and 19".into(),
+            ));
+        }
+        if pid <= 1 || is_kernel_thread(pid) {
             return Err(ActionError::Other("refused".into()));
         }
         Ok(())
@@ -198,27 +302,26 @@ pub mod procs {
         })
     }
 
-    /// Bittet den Prozess mit SIGTERM um ein reguläres Beenden.
+    /// Requests graceful termination of `pid` with SIGTERM.
     ///
-    /// Fehler: [ActionError::PermissionDenied] bei fehlenden Rechten,
-    /// [ActionError::NotFound], wenn der Prozess nicht mehr existiert, und
-    /// [ActionError::Other] mit "refused" für PID <= 1, den eigenen Prozess
-    /// und Kernel-Threads.
+    /// Errors: [ActionError::PermissionDenied] on missing permission,
+    /// [ActionError::NotFound] if the process no longer exists, and
+    /// [ActionError::Other] with `"refused"` for PID <= 1, the current process,
+    /// and kernel threads.
     pub fn terminate(pid: i32) -> Result<(), ActionError> {
         signal(pid, Signal::SIGTERM)
     }
 
-    /// Beendet den Prozess sofort mit SIGKILL. Fehler wie bei [terminate].
+    /// Terminates `pid` immediately with SIGKILL. Errors match [terminate].
     pub fn kill(pid: i32) -> Result<(), ActionError> {
         signal(pid, Signal::SIGKILL)
     }
 
-    /// Pfad des Helpers.
+    /// Path to the privileged helper.
     ///
-    /// In Debug- und Test-Builds kann er über die Umgebungsvariable
-    /// TM_HELPER_PATH überschrieben werden. In Release-Builds wird immer
-    /// [DEFAULT_HELPER_PATH] verwendet, damit der tatsächlich ausgeführte
-    /// Helper dem in der polkit-Policy hinterlegten exec.path entspricht.
+    /// In debug and test builds it may be overridden via the `TM_HELPER_PATH`
+    /// environment variable. Release builds always use [DEFAULT_HELPER_PATH] so
+    /// the executed binary matches `exec.path` in the polkit policy.
     pub fn helper_path() -> std::path::PathBuf {
         #[cfg(any(test, debug_assertions))]
         if let Some(p) = std::env::var_os("TM_HELPER_PATH").filter(|v| !v.is_empty()) {
@@ -227,14 +330,20 @@ pub mod procs {
         DEFAULT_HELPER_PATH.into()
     }
 
-    /// Beendet einen fremden Prozess mit dem gewählten Signal über pkexec und
-    /// tm-helper. polkit fragt dabei nach dem Administratorpasswort. Blockiert
-    /// bis der Dialog beendet ist, daher nicht im UI-Thread aufrufen. Erst nach
-    /// Bestätigung durch den Benutzer aufrufen.
-    ///
-    /// Abbruch oder fehlgeschlagene Authentifizierung (pkexec Exit 126/127)
-    /// ergibt [ActionError::PermissionDenied]. Die Exitcodes des Helpers:
-    /// 3 ungültige PID, 4 verweigert, 5 Prozess nicht gefunden, 6 keine Berechtigung.
+    fn map_helper_status(status: std::process::ExitStatus) -> Result<(), ActionError> {
+        match status.code() {
+            Some(0) => Ok(()),
+            Some(126) | Some(127) | Some(6) => Err(ActionError::PermissionDenied),
+            Some(5) => Err(ActionError::NotFound),
+            Some(4) => Err(ActionError::Other("refused".into())),
+            Some(code) => Err(ActionError::Other(format!("tm-helper exit code {code}"))),
+            None => Err(ActionError::Other("pkexec terminated by a signal".into())),
+        }
+    }
+
+    /// Ends another user's process with the chosen signal via `pkexec` and
+    /// `tm-helper`. polkit prompts for the administrator password. Blocks until
+    /// the dialog finishes, so do not call on the UI thread.
     pub fn signal_privileged(pid: i32, signal: KillSignal) -> Result<(), ActionError> {
         check_pid(pid)?;
         let status = Command::new("pkexec")
@@ -244,26 +353,51 @@ pub mod procs {
             .arg(signal.arg())
             .status()
             .map_err(|e| ActionError::Other(format!("could not start pkexec: {e}")))?;
-        match status.code() {
-            Some(0) => Ok(()),
-            Some(126) | Some(127) | Some(6) => Err(ActionError::PermissionDenied),
-            Some(5) => Err(ActionError::NotFound),
-            Some(4) => Err(ActionError::Other("refused".into())),
-            Some(code) => Err(ActionError::Other(format!("tm-helper Exitcode {code}"))),
-            None => Err(ActionError::Other("pkexec terminated by a signal".into())),
-        }
+        map_helper_status(status)
     }
 
-    /// Beendet einen fremden Prozess per SIGKILL über pkexec und tm-helper.
-    /// Siehe [signal_privileged].
+    /// Ends another user's process with SIGKILL via `pkexec` and `tm-helper`.
     pub fn kill_privileged(pid: i32) -> Result<(), ActionError> {
         signal_privileged(pid, KillSignal::Kill)
     }
 
-    /// Bittet einen fremden Prozess per SIGTERM über pkexec und tm-helper um
-    /// ein reguläres Beenden. Siehe [signal_privileged].
+    /// Requests graceful termination of another user's process via `pkexec` and `tm-helper`.
     pub fn terminate_privileged(pid: i32) -> Result<(), ActionError> {
         signal_privileged(pid, KillSignal::Term)
+    }
+
+    /// Changes the scheduling nice value of `pid` (`-20..=19`).
+    ///
+    /// First tries `setpriority(PRIO_PROCESS, pid, nice)` directly, which succeeds
+    /// without elevation when lowering priority on own processes. If the kernel
+    /// denies permission (raising priority or targeting another user's process),
+    /// falls back to `pkexec` + `tm-helper renice <pid> <nice>` (polkit action
+    /// `io.github.bjoernhar10.overlook.renice`).
+    pub fn set_nice(pid: i32, nice: i32) -> Result<(), ActionError> {
+        check_renice(pid, nice)?;
+        // SAFETY: setpriority is a standard POSIX syscall taking scalar arguments.
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) };
+        if rc == 0 {
+            return Ok(());
+        }
+        match Errno::last() {
+            Errno::ESRCH => Err(ActionError::NotFound),
+            Errno::EACCES | Errno::EPERM => set_nice_privileged(pid, nice),
+            other => Err(ActionError::Other(other.to_string())),
+        }
+    }
+
+    /// Changes the nice value of `pid` directly through `pkexec` and `tm-helper renice`.
+    pub fn set_nice_privileged(pid: i32, nice: i32) -> Result<(), ActionError> {
+        check_renice(pid, nice)?;
+        let status = Command::new("pkexec")
+            .arg(helper_path())
+            .arg("renice")
+            .arg(pid.to_string())
+            .arg(nice.to_string())
+            .status()
+            .map_err(|e| ActionError::Other(format!("could not start pkexec: {e}")))?;
+        map_helper_status(status)
     }
 
     /// Enables reading `/proc/<pid>/io` and DRM fdinfo of other users' processes
@@ -292,10 +426,10 @@ pub mod procs {
     }
 }
 
-/// systemd-Dienste des Systems und des aktuellen Benutzers über D-Bus.
+/// System and user systemd units via D-Bus.
 ///
-/// Dienste werden nur bei Bedarf geladen, nicht mit jedem Snapshot.
-/// Berechtigungsabfragen über polkit übernimmt systemd selbst.
+/// Units are loaded on demand, not with every snapshot.
+/// Permission prompts via polkit are handled by systemd itself.
 pub mod services {
     pub use crate::systemd::*;
 }

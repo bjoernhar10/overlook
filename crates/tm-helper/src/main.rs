@@ -2,6 +2,7 @@
 //!
 //! Usage:
 //!   tm-helper kill <pid> <TERM|KILL>
+//!   tm-helper renice <pid> <nice>
 //!   tm-helper read-procs
 //!
 //! `read-procs` is read-only. It prints, for every process, the counters from
@@ -12,11 +13,11 @@
 //! Exit codes:
 //! - 0: success
 //! - 1: invalid arguments
-//! - 3: invalid PID (not a positive number)
-//! - 4: refused (PID <= 1 or own process)
+//! - 3: invalid PID or nice value
+//! - 4: refused (PID <= 1, own process for kill, or kernel thread)
 //! - 5: process not found
 //! - 6: permission denied
-//! - 7: other error while sending the signal
+//! - 7: other error while performing the action
 
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -26,22 +27,28 @@ use nix::errno::Errno;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 
-const USAGE: &str = "Usage: tm-helper kill <pid> <TERM|KILL>\n       tm-helper read-procs";
+const USAGE: &str = "\
+Usage: tm-helper kill <pid> <TERM|KILL>
+       tm-helper renice <pid> <nice>
+       tm-helper read-procs";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.as_slice() == ["read-procs"] {
         return read_procs();
     }
-    let [cmd, pid, sig] = args.as_slice() else {
+    let [cmd, pid, arg] = args.as_slice() else {
         eprintln!("{USAGE}");
         return ExitCode::from(1);
     };
-    if cmd != "kill" {
-        eprintln!("{USAGE}");
-        return ExitCode::from(1);
+    match cmd.as_str() {
+        "kill" => kill_cmd(pid, arg),
+        "renice" => renice_cmd(pid, arg),
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(1)
+        }
     }
-    kill_cmd(pid, sig)
 }
 
 fn kill_cmd(pid: &str, sig: &str) -> ExitCode {
@@ -86,6 +93,48 @@ fn kill_cmd(pid: &str, sig: &str) -> ExitCode {
     }
 }
 
+fn renice_cmd(pid_str: &str, nice_str: &str) -> ExitCode {
+    let Ok(pid) = pid_str.parse::<i32>() else {
+        eprintln!("Invalid PID");
+        return ExitCode::from(3);
+    };
+    if pid <= 0 {
+        eprintln!("Invalid PID");
+        return ExitCode::from(3);
+    }
+    let Ok(nice) = nice_str.parse::<i32>() else {
+        eprintln!("Invalid nice value");
+        return ExitCode::from(3);
+    };
+    if !(-20..=19).contains(&nice) {
+        eprintln!("Nice value out of range (-20..=19)");
+        return ExitCode::from(3);
+    }
+    if pid <= 1 || is_kernel_thread(pid) {
+        eprintln!("Refused");
+        return ExitCode::from(4);
+    }
+    // SAFETY: setpriority is a standard POSIX syscall taking scalar arguments.
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) };
+    if rc == 0 {
+        return ExitCode::SUCCESS;
+    }
+    match Errno::last() {
+        Errno::ESRCH => {
+            eprintln!("Process not found");
+            ExitCode::from(5)
+        }
+        Errno::EPERM | Errno::EACCES => {
+            eprintln!("Permission denied");
+            ExitCode::from(6)
+        }
+        e => {
+            eprintln!("Changing priority failed: {e}");
+            ExitCode::from(7)
+        }
+    }
+}
+
 /// Writes one snapshot of all processes.
 fn dump(out: &mut impl Write) -> io::Result<()> {
     let Ok(entries) = fs::read_dir("/proc") else {
@@ -125,7 +174,6 @@ fn dump(out: &mut impl Write) -> io::Result<()> {
             }
             writeln!(out, "fd")?;
             for line in text.lines().filter(|l| l.starts_with("drm-")) {
-                // Only drm-* lines, and never more than one line per entry.
                 writeln!(out, "{}", line.replace(['\r'], ""))?;
             }
             writeln!(out, "endfd")?;
@@ -155,7 +203,7 @@ fn read_procs() -> ExitCode {
 
 const PF_KTHREAD: u64 = 0x0020_0000;
 
-/// kthreadd (PID 2), child of kthreadd (ppid 2) or PF_KTHREAD in /proc/<pid>/stat.
+/// kthreadd (PID 2), child of kthreadd (ppid 2), or PF_KTHREAD in /proc/<pid>/stat.
 fn is_kernel_thread(pid: i32) -> bool {
     if pid == 2 {
         return true;

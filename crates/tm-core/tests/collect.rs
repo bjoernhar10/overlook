@@ -306,3 +306,120 @@ fn smoke_real_system_does_not_panic() {
     }
     let _ = second.to_json_pretty().unwrap();
 }
+
+#[test]
+fn xe_gpu_cycles_and_idle_residency_wired_into_snapshot() {
+    use std::os::unix::fs::symlink;
+    use tm_core::EngineClass;
+
+    let root = std::env::temp_dir().join(format!("overlook-xe-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+
+    // Minimal sysroot with an Intel Arc B580 (xe driver) at PCI 0000:03:00.0
+    let pci_dev = root.join("sys/devices/pci0000:00/0000:03:00.0");
+    let driver_dir = root.join("sys/bus/pci/drivers/xe");
+    let gtidle = pci_dev.join("tile0/gt0/gtidle");
+    let drm_card = root.join("sys/class/drm/card0");
+    let proc_dir = root.join("proc/5001/fdinfo");
+
+    fs::create_dir_all(&gtidle).unwrap();
+    fs::create_dir_all(&driver_dir).unwrap();
+    fs::create_dir_all(&drm_card).unwrap();
+    fs::create_dir_all(&proc_dir).unwrap();
+
+    fs::write(pci_dev.join("vendor"), "0x8086\n").unwrap();
+    fs::write(pci_dev.join("device"), "0xe20b\n").unwrap();
+    symlink(&driver_dir, pci_dev.join("driver")).unwrap();
+    symlink(&pci_dev, drm_card.join("device")).unwrap();
+    fs::write(gtidle.join("idle_residency_ms"), "1000\n").unwrap();
+
+    // Minimal /proc/stat and /proc/meminfo plus AI worker process with xe fdinfo
+    fs::write(root.join("proc/stat"), "cpu  100 0 50 850 0 0 0 0 0 0\n").unwrap();
+    fs::write(
+        root.join("proc/meminfo"),
+        "MemTotal:       16384000 kB\nMemAvailable:   12000000 kB\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("proc/5001/stat"),
+        "5001 (ai-worker) R 1 5001 5001 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 1 0 100 0 100",
+    )
+    .unwrap();
+    fs::write(
+        root.join("proc/5001/status"),
+        "Name:\tai-worker\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t102400 kB\n",
+    )
+    .unwrap();
+    fs::write(
+        proc_dir.join("10"),
+        "\
+drm-driver:\txe
+drm-client-id:\t7
+drm-pdev:\t0000:03:00.0
+drm-cycles-ccs:\t1000
+drm-total-cycles-ccs:\t10000
+drm-engine-capacity-ccs:\t2
+drm-cycles-vcs:\t500
+drm-total-cycles-vcs:\t10000
+",
+    )
+    .unwrap();
+
+    let mut collector = Collector::with_root(SysRoot::from_root(&root));
+    let first = collector.sample();
+    assert_eq!(first.gpus.len(), 1);
+    assert_eq!(first.gpus[0].driver.as_deref(), Some("xe"));
+    // First tick must not report a fake 0% util_pct.
+    assert_eq!(first.gpus[0].util_pct, None);
+
+    // Advance time and update counters:
+    // idle_residency_ms unchanged (1000 -> 1000) over >= 50ms -> ~100% device busy.
+    // ccs: +1200 cycles out of +1000 total_cycles across capacity 2 -> 60% compute.
+    // vcs: +300 cycles out of +1000 total_cycles (capacity 1) -> 30% video decode.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    fs::write(
+        proc_dir.join("10"),
+        "\
+drm-driver:\txe
+drm-client-id:\t7
+drm-pdev:\t0000:03:00.0
+drm-cycles-ccs:\t2200
+drm-total-cycles-ccs:\t11000
+drm-engine-capacity-ccs:\t2
+drm-cycles-vcs:\t800
+drm-total-cycles-vcs:\t11000
+",
+    )
+    .unwrap();
+
+    let second = collector.sample();
+    let gpu = &second.gpus[0];
+    let util = gpu.util_pct.expect("xe GPU util_pct must be populated");
+    assert!(util > 50.0, "expected high xe GPU busy, got {util}");
+
+    let engines = gpu
+        .engines
+        .as_ref()
+        .expect("xe GPU engine breakdown must be populated");
+    let compute = engines
+        .iter()
+        .find(|e| e.class == EngineClass::Compute)
+        .expect("Compute engine must be present");
+    assert!(
+        (compute.util_pct - 60.0).abs() < 1.0,
+        "expected Compute ~60% (divided by capacity 2), got {}",
+        compute.util_pct
+    );
+    let video = engines
+        .iter()
+        .find(|e| e.class == EngineClass::Video)
+        .expect("Video engine must be present");
+    assert!(
+        (video.util_pct - 30.0).abs() < 1.0,
+        "expected Video ~30%, got {}",
+        video.util_pct
+    );
+    assert!(gpu.dec_pct.is_some_and(|d| (d - 30.0).abs() < 1.0));
+
+    let _ = fs::remove_dir_all(&root);
+}
